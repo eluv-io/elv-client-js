@@ -279,11 +279,9 @@ class LiveConf {
         throw "protocol not supported - " + this.getFormat();
     }
 
-    if(audioCodec == "aac") {
-      seg.audio = 29.76 * sampleRate;
-    } else {
-      seg.audio = 29.76 * 48000; // Other codecs are resampled @48000
-    }
+    const audioSegDuration = seg.audioSegDuration ?? 29.76;
+    delete seg.audioSegDuration;
+    seg.audio = Math.round(audioSegDuration * (audioCodec == "aac" ? sampleRate : 48000) * 100) / 100;
 
     return seg;
   }
@@ -339,9 +337,10 @@ class LiveConf {
         break;
       case "50":
         //seg.videoFrameDurationTs = 1800;
-        seg.video = sourceTimescale * 30;
-        seg.keyint = 100;
-        seg.duration = "30";
+        seg.video = Math.round(sourceTimescale * 38.4);
+        seg.keyint = 128;
+        seg.duration = "38.4";
+        seg.audioSegDuration = 38.4;
         break;
       case "60":
         //seg.videoFrameDurationTs = 1500;

@@ -263,16 +263,16 @@ describe("Live stream copy to VOD draft reuse", () => {
 });
 
 describe("LiveConf profile segment overrides", () => {
-  const probeData = {
+  const ProbeData = frameRate => ({
     format: {format_name: "mpegts", filename: "srt://example.test:9000"},
     streams: [
-      {codec_type: "video", frame_rate: "25", width: 1920, height: 1080},
+      {codec_type: "video", frame_rate: frameRate, width: 1920, height: 1080},
       {codec_type: "audio", codec_name: "aac", sample_rate: "48000", channels: 2}
     ]
-  };
+  });
 
-  const XcParams = liveRecordingConfigProfile => {
-    const liveConf = new LiveConf({url: "srt://example.test:9000", probeData, nodeId: "inod", nodeUrl: "https://node.test"});
+  const XcParams = (liveRecordingConfigProfile, frameRate="25") => {
+    const liveConf = new LiveConf({url: "srt://example.test:9000", probeData: ProbeData(frameRate), nodeId: "inod", nodeUrl: "https://node.test"});
     const conf = liveConf.generateLiveConf({customSettings: {liveRecordingConfigProfile}});
     return conf.live_recording.recording_config.recording_params.xc_params;
   };
@@ -300,6 +300,20 @@ describe("LiveConf profile segment overrides", () => {
     assert.strictEqual(xc.force_keyint, 50);
     assert.strictEqual(xc.audio_seg_duration_ts, 29.76 * 48000);
     assert.strictEqual(xc.video_seg_duration_ts, 90000 * 30);
+  });
+
+  test("defaults 50fps streams to 38.4-second segments", () => {
+    const xc = XcParams(undefined, "50");
+    assert.strictEqual(xc.seg_duration, "38.4");
+    assert.strictEqual(xc.force_keyint, 128);
+    assert.strictEqual(xc.audio_seg_duration_ts, 1843200);
+    assert.strictEqual(xc.video_seg_duration_ts, 3456000);
+  });
+
+  test("lets a profile override the 50fps defaults", () => {
+    const xc = XcParams({recording_params: {xc_params: {seg_duration: "30", force_keyint: 100}}}, "50");
+    assert.strictEqual(xc.seg_duration, "30");
+    assert.strictEqual(xc.force_keyint, 100);
   });
 });
 
