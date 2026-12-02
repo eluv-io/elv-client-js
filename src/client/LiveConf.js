@@ -614,11 +614,11 @@ class LiveConf {
     const segDurations = this.calcSegDuration({sourceTimescale, sampleRate, audioCodec});
 
     // Segment conditioning parameters
-    conf.live_recording.recording_config.recording_params.xc_params.seg_duration = segDurations.duration;
-    conf.live_recording.recording_config.recording_params.xc_params.audio_seg_duration_ts = segDurations.audio;
+    conf.live_recording.recording_config.recording_params.xc_params.seg_duration = customXcParams?.seg_duration ?? segDurations.duration;
+    conf.live_recording.recording_config.recording_params.xc_params.audio_seg_duration_ts = customXcParams?.audio_seg_duration_ts ?? segDurations.audio;
     conf.live_recording.recording_config.recording_params.xc_params.video_seg_duration_ts =
       customXcParams?.video_seg_duration_ts ?? segDurations.video;
-    conf.live_recording.recording_config.recording_params.xc_params.force_keyint = segDurations.keyint;
+    conf.live_recording.recording_config.recording_params.xc_params.force_keyint = customXcParams?.force_keyint ?? segDurations.keyint;
 
     // These must be recomputed from scratch on every (re)configuration to avoid stale values
     if(R.isNil(customXcParams?.video_time_base)) {
