@@ -2,6 +2,7 @@ const assert = require("assert");
 const TestSuite = require("./TestSuite/TestSuite");
 const {describe, test, runTests} = new TestSuite();
 const {StreamCopyToVod} = require("../src/client/LiveStream");
+const {LiveConf} = require("../src/client/LiveConf");
 const profile = require("../src/abr_profiles/abr_profile_live_to_vod");
 
 const recordingConfig = {
@@ -23,7 +24,7 @@ const RunCopy = async ({recordingParams=recordingConfig, options={}, existing={}
   let initialized = false;
   const client = {
     StreamStatus: async options => {
-      assert.deepStrictEqual(options, {name: "iq__live", showParams: true});
+      assert.deepStrictEqual(options, {name: "iq__live", includeRecordingInfo: true, includeParams: true});
       return {libraryId: "ilibLive", recordingParams, lroStatusUrl: "https://example.test/live/status"};
     },
     Log: () => {},
@@ -258,6 +259,47 @@ describe("Live stream copy to VOD draft reuse", () => {
     const {order, status} = await RunCopy();
     assert.strictEqual(order.filter(action => action === "edit").length, 1);
     assert.strictEqual(status.targetWriteToken, "tqw__target");
+  });
+});
+
+describe("LiveConf profile segment overrides", () => {
+  const probeData = {
+    format: {format_name: "mpegts", filename: "srt://example.test:9000"},
+    streams: [
+      {codec_type: "video", frame_rate: "25", width: 1920, height: 1080},
+      {codec_type: "audio", codec_name: "aac", sample_rate: "48000", channels: 2}
+    ]
+  };
+
+  const XcParams = liveRecordingConfigProfile => {
+    const liveConf = new LiveConf({url: "srt://example.test:9000", probeData, nodeId: "inod", nodeUrl: "https://node.test"});
+    const conf = liveConf.generateLiveConf({customSettings: {liveRecordingConfigProfile}});
+    return conf.live_recording.recording_config.recording_params.xc_params;
+  };
+
+  test("uses segment parameters stated by the profile", () => {
+    const xc = XcParams({
+      recording_params: {
+        xc_params: {
+          seg_duration: "38.4",
+          force_keyint: 128,
+          audio_seg_duration_ts: 1843200,
+          video_seg_duration_ts: 3456000
+        }
+      }
+    });
+    assert.strictEqual(xc.seg_duration, "38.4");
+    assert.strictEqual(xc.force_keyint, 128);
+    assert.strictEqual(xc.audio_seg_duration_ts, 1843200);
+    assert.strictEqual(xc.video_seg_duration_ts, 3456000);
+  });
+
+  test("computes segment parameters when the profile does not state them", () => {
+    const xc = XcParams(undefined);
+    assert.strictEqual(xc.seg_duration, "30");
+    assert.strictEqual(xc.force_keyint, 50);
+    assert.strictEqual(xc.audio_seg_duration_ts, 29.76 * 48000);
+    assert.strictEqual(xc.video_seg_duration_ts, 90000 * 30);
   });
 });
 
