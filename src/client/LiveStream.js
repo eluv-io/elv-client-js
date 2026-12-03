@@ -357,14 +357,15 @@ exports.StreamCreate = async function({
   // Add access group permissions
   await Promise.all(
     adminGroups.filter(el => !!el).map(async(group) => {
-      if(!group) { return; }
-
-      await
-        this.AddContentObjectGroupPermission({
+      try {
+        await this.AddContentObjectGroupPermission({
           objectId,
           groupAddress: group,
           permission: "manage"
         });
+      } catch(error) {
+        console.error(`Failed to add access group permission for ${group}`, error);
+      }
     })
   );
 
