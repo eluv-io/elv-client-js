@@ -317,6 +317,50 @@ describe("LiveConf profile segment overrides", () => {
   });
 });
 
+describe("LiveConf deinterlace", () => {
+  const XcParams = ({fieldOrder, profile, liveRecordingMeta}={}) => {
+    const probeData = {
+      format: {format_name: "mpegts", filename: "srt://example.test:9000"},
+      streams: [
+        {codec_type: "video", frame_rate: "25", width: 1920, height: 1080, field_order: fieldOrder},
+        {codec_type: "audio", codec_name: "aac", sample_rate: "48000", channels: 2}
+      ]
+    };
+    const liveConf = new LiveConf({url: "srt://example.test:9000", probeData, nodeId: "inod", nodeUrl: "https://node.test", liveRecordingMeta});
+    const conf = liveConf.generateLiveConf({customSettings: {liveRecordingConfigProfile: profile}});
+    return conf.live_recording.recording_config.recording_params.xc_params;
+  };
+
+  const DeinterlaceProfile = deinterlace => ({recording_params: {xc_params: {deinterlace}}});
+
+  test("sets deinterlace for each interlaced field order", () => {
+    ["tt", "bb", "tb", "bt"].forEach(fieldOrder => {
+      assert.strictEqual(XcParams({fieldOrder}).deinterlace, 1, fieldOrder);
+    });
+  });
+
+  test("leaves deinterlace unset for non-interlaced field orders", () => {
+    ["progressive", "unknown", undefined].forEach(fieldOrder => {
+      assert.strictEqual("deinterlace" in XcParams({fieldOrder}), false, String(fieldOrder));
+    });
+  });
+
+  test("probe overrides a profile's deinterlace value", () => {
+    assert.strictEqual("deinterlace" in XcParams({fieldOrder: "progressive", profile: DeinterlaceProfile(1)}), false);
+    assert.strictEqual(XcParams({fieldOrder: "tt", profile: DeinterlaceProfile(0)}).deinterlace, 1);
+  });
+
+  test("clears a saved deinterlace value when the new probe is progressive", () => {
+    const liveRecordingMeta = {recording_config: {recording_params: {xc_params: {deinterlace: 1}}}};
+    assert.strictEqual("deinterlace" in XcParams({fieldOrder: "progressive", liveRecordingMeta}), false);
+  });
+
+  test("drops deinterlace for an audio only ladder", () => {
+    const profile = {playout_config: {ladder_specs: {video: [], audio: [{bit_rate: 192000, channels: 2, codecs: "mp4a.40.2"}]}}};
+    assert.strictEqual("deinterlace" in XcParams({fieldOrder: "tt", profile}), false);
+  });
+});
+
 if(!module.parent) {
   runTests().then(stats => process.exit(stats.failed.length > 0 ? 1 : 0)).catch(error => {
     console.error(error);

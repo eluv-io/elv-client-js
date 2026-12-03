@@ -72,6 +72,8 @@ const VIDEO_ONLY_XC_PARAMS = [
   "video_time_base"
 ];
 
+const INTERLACED_FIELD_ORDERS = ["tt", "bb", "tb", "bt"];
+
 const LiveconfTemplate = {
   live_recording: {
     fabric_config: {
@@ -214,6 +216,10 @@ class LiveConf {
     }
 
     return audioStreams;
+  }
+
+  isInterlaced() {
+    return INTERLACED_FIELD_ORDERS.includes(this.getStreamDataForCodecType("video")?.field_order);
   }
 
   getFrameRate() {
@@ -635,6 +641,12 @@ class LiveConf {
     if(R.isNil(customXcParams?.video_frame_duration_ts)) {
       conf.live_recording.recording_config.recording_params.xc_params.video_frame_duration_ts =
         segDurations.videoFrameDurationTs || null;
+    }
+
+    if(this.isInterlaced()) {
+      conf.live_recording.recording_config.recording_params.xc_params.deinterlace = 1;
+    } else {
+      delete conf.live_recording.recording_config.recording_params.xc_params.deinterlace;
     }
 
     // Reset ladder specs (updating existing stream will carry over old specs
