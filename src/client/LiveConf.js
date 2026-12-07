@@ -72,6 +72,8 @@ const VIDEO_ONLY_XC_PARAMS = [
   "video_time_base"
 ];
 
+const INTERLACED_FIELD_ORDERS = ["tt", "bb", "tb", "bt"];
+
 const LiveconfTemplate = {
   live_recording: {
     fabric_config: {
@@ -216,6 +218,10 @@ class LiveConf {
     return audioStreams;
   }
 
+  isInterlaced() {
+    return INTERLACED_FIELD_ORDERS.includes(this.getStreamDataForCodecType("video")?.field_order);
+  }
+
   getFrameRate() {
     let videoStream = this.getStreamDataForCodecType("video");
     let frameRate = videoStream.r_frame_rate || videoStream.frame_rate;
@@ -279,11 +285,9 @@ class LiveConf {
         throw "protocol not supported - " + this.getFormat();
     }
 
-    if(audioCodec == "aac") {
-      seg.audio = 29.76 * sampleRate;
-    } else {
-      seg.audio = 29.76 * 48000; // Other codecs are resampled @48000
-    }
+    const audioSegDuration = seg.audioSegDuration ?? 29.76;
+    delete seg.audioSegDuration;
+    seg.audio = audioSegDuration * (audioCodec == "aac" ? sampleRate : 48000);
 
     return seg;
   }
@@ -339,9 +343,10 @@ class LiveConf {
         break;
       case "50":
         //seg.videoFrameDurationTs = 1800;
-        seg.video = sourceTimescale * 30;
-        seg.keyint = 100;
-        seg.duration = "30";
+        seg.video = sourceTimescale * 38.4;
+        seg.keyint = 128;
+        seg.duration = "38.4";
+        seg.audioSegDuration = 38.4;
         break;
       case "60":
         //seg.videoFrameDurationTs = 1500;
@@ -614,11 +619,11 @@ class LiveConf {
     const segDurations = this.calcSegDuration({sourceTimescale, sampleRate, audioCodec});
 
     // Segment conditioning parameters
-    conf.live_recording.recording_config.recording_params.xc_params.seg_duration = segDurations.duration;
-    conf.live_recording.recording_config.recording_params.xc_params.audio_seg_duration_ts = segDurations.audio;
+    conf.live_recording.recording_config.recording_params.xc_params.seg_duration = customXcParams?.seg_duration ?? segDurations.duration;
+    conf.live_recording.recording_config.recording_params.xc_params.audio_seg_duration_ts = customXcParams?.audio_seg_duration_ts ?? segDurations.audio;
     conf.live_recording.recording_config.recording_params.xc_params.video_seg_duration_ts =
       customXcParams?.video_seg_duration_ts ?? segDurations.video;
-    conf.live_recording.recording_config.recording_params.xc_params.force_keyint = segDurations.keyint;
+    conf.live_recording.recording_config.recording_params.xc_params.force_keyint = customXcParams?.force_keyint ?? segDurations.keyint;
 
     // These must be recomputed from scratch on every (re)configuration to avoid stale values
     if(R.isNil(customXcParams?.video_time_base)) {
@@ -636,6 +641,12 @@ class LiveConf {
     if(R.isNil(customXcParams?.video_frame_duration_ts)) {
       conf.live_recording.recording_config.recording_params.xc_params.video_frame_duration_ts =
         segDurations.videoFrameDurationTs || null;
+    }
+
+    if(this.isInterlaced()) {
+      conf.live_recording.recording_config.recording_params.xc_params.deinterlace = 1;
+    } else {
+      delete conf.live_recording.recording_config.recording_params.xc_params.deinterlace;
     }
 
     // Reset ladder specs (updating existing stream will carry over old specs
