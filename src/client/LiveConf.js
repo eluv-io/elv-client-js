@@ -287,7 +287,7 @@ class LiveConf {
 
     const audioSegDuration = seg.audioSegDuration ?? 29.76;
     delete seg.audioSegDuration;
-    seg.audio = (audioSegDuration * (audioCodec == "aac" ? sampleRate : 48000) * 100) / 100;
+    seg.audio = audioSegDuration * (audioCodec == "aac" ? sampleRate : 48000);
 
     return seg;
   }
