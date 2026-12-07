@@ -2,6 +2,7 @@ const assert = require("assert");
 const TestSuite = require("./TestSuite/TestSuite");
 const {describe, test, runTests} = new TestSuite();
 const {StreamCopyToVod} = require("../src/client/LiveStream");
+const {LiveConf} = require("../src/client/LiveConf");
 const profile = require("../src/abr_profiles/abr_profile_live_to_vod");
 
 const recordingConfig = {
@@ -23,7 +24,7 @@ const RunCopy = async ({recordingParams=recordingConfig, options={}, existing={}
   let initialized = false;
   const client = {
     StreamStatus: async options => {
-      assert.deepStrictEqual(options, {name: "iq__live", showParams: true});
+      assert.deepStrictEqual(options, {name: "iq__live", includeRecordingInfo: true, includeParams: true});
       return {libraryId: "ilibLive", recordingParams, lroStatusUrl: "https://example.test/live/status"};
     },
     Log: () => {},
@@ -258,6 +259,105 @@ describe("Live stream copy to VOD draft reuse", () => {
     const {order, status} = await RunCopy();
     assert.strictEqual(order.filter(action => action === "edit").length, 1);
     assert.strictEqual(status.targetWriteToken, "tqw__target");
+  });
+});
+
+describe("LiveConf profile segment overrides", () => {
+  const ProbeData = frameRate => ({
+    format: {format_name: "mpegts", filename: "srt://example.test:9000"},
+    streams: [
+      {codec_type: "video", frame_rate: frameRate, width: 1920, height: 1080},
+      {codec_type: "audio", codec_name: "aac", sample_rate: "48000", channels: 2}
+    ]
+  });
+
+  const XcParams = (liveRecordingConfigProfile, frameRate="25") => {
+    const liveConf = new LiveConf({url: "srt://example.test:9000", probeData: ProbeData(frameRate), nodeId: "inod", nodeUrl: "https://node.test"});
+    const conf = liveConf.generateLiveConf({customSettings: {liveRecordingConfigProfile}});
+    return conf.live_recording.recording_config.recording_params.xc_params;
+  };
+
+  test("uses segment parameters stated by the profile", () => {
+    const xc = XcParams({
+      recording_params: {
+        xc_params: {
+          seg_duration: "38.4",
+          force_keyint: 128,
+          audio_seg_duration_ts: 1843200,
+          video_seg_duration_ts: 3456000
+        }
+      }
+    });
+    assert.strictEqual(xc.seg_duration, "38.4");
+    assert.strictEqual(xc.force_keyint, 128);
+    assert.strictEqual(xc.audio_seg_duration_ts, 1843200);
+    assert.strictEqual(xc.video_seg_duration_ts, 3456000);
+  });
+
+  test("computes segment parameters when the profile does not state them", () => {
+    const xc = XcParams(undefined);
+    assert.strictEqual(xc.seg_duration, "30");
+    assert.strictEqual(xc.force_keyint, 50);
+    assert.strictEqual(xc.audio_seg_duration_ts, 29.76 * 48000);
+    assert.strictEqual(xc.video_seg_duration_ts, 90000 * 30);
+  });
+
+  test("defaults 50fps streams to 38.4-second segments", () => {
+    const xc = XcParams(undefined, "50");
+    assert.strictEqual(xc.seg_duration, "38.4");
+    assert.strictEqual(xc.force_keyint, 128);
+    assert.strictEqual(xc.audio_seg_duration_ts, 1843200);
+    assert.strictEqual(xc.video_seg_duration_ts, 3456000);
+  });
+
+  test("lets a profile override the 50fps defaults", () => {
+    const xc = XcParams({recording_params: {xc_params: {seg_duration: "30", force_keyint: 100}}}, "50");
+    assert.strictEqual(xc.seg_duration, "30");
+    assert.strictEqual(xc.force_keyint, 100);
+  });
+});
+
+describe("LiveConf deinterlace", () => {
+  const XcParams = ({fieldOrder, profile, liveRecordingMeta}={}) => {
+    const probeData = {
+      format: {format_name: "mpegts", filename: "srt://example.test:9000"},
+      streams: [
+        {codec_type: "video", frame_rate: "25", width: 1920, height: 1080, field_order: fieldOrder},
+        {codec_type: "audio", codec_name: "aac", sample_rate: "48000", channels: 2}
+      ]
+    };
+    const liveConf = new LiveConf({url: "srt://example.test:9000", probeData, nodeId: "inod", nodeUrl: "https://node.test", liveRecordingMeta});
+    const conf = liveConf.generateLiveConf({customSettings: {liveRecordingConfigProfile: profile}});
+    return conf.live_recording.recording_config.recording_params.xc_params;
+  };
+
+  const DeinterlaceProfile = deinterlace => ({recording_params: {xc_params: {deinterlace}}});
+
+  test("sets deinterlace for each interlaced field order", () => {
+    ["tt", "bb", "tb", "bt"].forEach(fieldOrder => {
+      assert.strictEqual(XcParams({fieldOrder}).deinterlace, 1, fieldOrder);
+    });
+  });
+
+  test("leaves deinterlace unset for non-interlaced field orders", () => {
+    ["progressive", "unknown", undefined].forEach(fieldOrder => {
+      assert.strictEqual("deinterlace" in XcParams({fieldOrder}), false, String(fieldOrder));
+    });
+  });
+
+  test("probe overrides a profile's deinterlace value", () => {
+    assert.strictEqual("deinterlace" in XcParams({fieldOrder: "progressive", profile: DeinterlaceProfile(1)}), false);
+    assert.strictEqual(XcParams({fieldOrder: "tt", profile: DeinterlaceProfile(0)}).deinterlace, 1);
+  });
+
+  test("clears a saved deinterlace value when the new probe is progressive", () => {
+    const liveRecordingMeta = {recording_config: {recording_params: {xc_params: {deinterlace: 1}}}};
+    assert.strictEqual("deinterlace" in XcParams({fieldOrder: "progressive", liveRecordingMeta}), false);
+  });
+
+  test("drops deinterlace for an audio only ladder", () => {
+    const profile = {playout_config: {ladder_specs: {video: [], audio: [{bit_rate: 192000, channels: 2, codecs: "mp4a.40.2"}]}}};
+    assert.strictEqual("deinterlace" in XcParams({fieldOrder: "tt", profile}), false);
   });
 });
 

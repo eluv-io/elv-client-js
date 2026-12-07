@@ -357,14 +357,15 @@ exports.StreamCreate = async function({
   // Add access group permissions
   await Promise.all(
     adminGroups.filter(el => !!el).map(async(group) => {
-      if(!group) { return; }
-
-      await
-        this.AddContentObjectGroupPermission({
+      try {
+        await this.AddContentObjectGroupPermission({
           objectId,
           groupAddress: group,
           permission: "manage"
         });
+      } catch(error) {
+        console.error(`Failed to add access group permission for ${group}`, error);
+      }
     })
   );
 
@@ -1800,7 +1801,7 @@ exports.StreamInitialize = async function({
       return {};
     }
 
-    res = await this.StreamSetOfferingAndDRM({
+    return await this.StreamSetOfferingAndDRM({
       name,
       typeAbrMaster,
       typeLiveStream,
@@ -1809,8 +1810,6 @@ exports.StreamInitialize = async function({
       writeToken,
       finalize
     });
-
-    return res;
   } catch(error) {
     console.error("Unable to intitialize stream", error);
   }
