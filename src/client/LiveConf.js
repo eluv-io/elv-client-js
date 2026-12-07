@@ -287,7 +287,7 @@ class LiveConf {
 
     const audioSegDuration = seg.audioSegDuration ?? 29.76;
     delete seg.audioSegDuration;
-    seg.audio = Math.round(audioSegDuration * (audioCodec == "aac" ? sampleRate : 48000) * 100) / 100;
+    seg.audio = (audioSegDuration * (audioCodec == "aac" ? sampleRate : 48000) * 100) / 100;
 
     return seg;
   }
@@ -343,7 +343,7 @@ class LiveConf {
         break;
       case "50":
         //seg.videoFrameDurationTs = 1800;
-        seg.video = Math.round(sourceTimescale * 38.4);
+        seg.video = sourceTimescale * 38.4;
         seg.keyint = 128;
         seg.duration = "38.4";
         seg.audioSegDuration = 38.4;
