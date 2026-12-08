@@ -1840,7 +1840,7 @@ exports.StreamSetOfferingAndDRM = async function({
   writeToken,
   finalize=true
 }) {
-  let status = await this.StreamStatus({name});
+  let status = await this.StreamStatus({name, writeToken});
   console.log('StreamSetOfferingAndDrm', status)
   const validStates = ["uninitialized", "inactive", "stopped", "unconfigured", "initialized"];
   if(!validStates.includes(status.state)) {
