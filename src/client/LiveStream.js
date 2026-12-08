@@ -18,6 +18,7 @@ const LRCProfile = require("../live_recording_config_profiles/live_recording_con
 const R = require("ramda");
 const UrlJoin = require("url-join");
 const URI = require("urijs");
+const PlayoutFormats = require("../abr_profiles/playout_formats.js");
 
 const MakeTxLessToken = async({client, libraryId, objectId, versionHash}) => {
   const tok = await client.authClient.AuthorizationToken({libraryId, objectId,
@@ -47,16 +48,7 @@ const Sleep = (ms) => {
   return new Promise(resolve => setTimeout(resolve, ms));
 };
 
-const VALID_PLAYOUT_FORMATS = [
-  "hls-sample-aes",
-  "hls-aes128",
-  "hls-fairplay",
-  "hls-widevine-cenc",
-  "hls-playready-cenc",
-  "dash-widevine",
-  "hls-clear",
-  "dash-clear"
-];
+const VALID_PLAYOUT_FORMATS = Object.keys(PlayoutFormats);
 
 /**
  * Converts a list of File objects into an array of file info objects suitable for upload.
@@ -3238,12 +3230,11 @@ exports.StreamCopyToVod = async function({
   const objectId = name;
   const clearProfile = require("../abr_profiles/abr_profile_live_to_vod.js");
   const drmProfile = require("../abr_profiles/abr_profile_live_to_vod_drm.js");
-  const playoutFormatOptions = require("../abr_profiles/playout_formats.js");
 
   if(playoutFormats) {
-    const invalid = playoutFormats.filter(format => !playoutFormatOptions[format]);
+    const invalid = playoutFormats.filter(format => !PlayoutFormats[format]);
     if(playoutFormats.length === 0 || invalid.length > 0) {
-      throw Error(`Invalid playoutFormats: ${invalid.join(", ") || "none given"}. Valid values: ${Object.keys(playoutFormatOptions).join(", ")}`);
+      throw Error(`Invalid playoutFormats: ${invalid.join(", ") || "none given"}. Valid values: ${Object.keys(PlayoutFormats).join(", ")}`);
     }
 
     drm = playoutFormats.some(format => !format.includes("clear"));
@@ -3252,7 +3243,7 @@ exports.StreamCopyToVod = async function({
   const abrProfile = R.clone(drm ? drmProfile : clearProfile);
 
   if(playoutFormats) {
-    abrProfile.playout_formats = R.clone(R.pick(playoutFormats, playoutFormatOptions));
+    abrProfile.playout_formats = R.clone(R.pick(playoutFormats, PlayoutFormats));
   }
 
   const status = await this.StreamStatus({name, includeRecordingInfo: true, includeParams: true});
