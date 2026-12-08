@@ -3171,7 +3171,9 @@ exports.StreamListUrls = async function({siteId}={}) {
  * @param {string} name - Object ID or name of the live stream
  * @param {string} targetObjectId - Object ID of the target VOD object
  * @param {string=} writeToken - Use this draft (by default 'finalize' is true and the object gets finalized)
- * @param {boolean=} drm - Enable DRM (default false)
+ * @param {boolean=} drm - Enable DRM (default false). Ignored when playoutFormats is given
+ * @param {Array<string>=} playoutFormats - Exact playout formats for the VOD offering, e.g. ["hls-clear", "hls-fairplay"].
+ * DRM is enabled if any format is not clear. Defaults to the formats implied by drm
  * @param {boolean=} includeTags - Copy video tags from the live stream (default false)
  * @param {boolean=} defaultDash - Add a clear DASH default_dash offering for Chromecast (default false)
  * @param {boolean=} keepExistingStreams - Preserve existing target stream info, including thumbnails (default false)
@@ -3222,6 +3224,7 @@ exports.StreamCopyToVod = async function({
   targetObjectId,
   writeToken,
   drm=false,
+  playoutFormats,
   includeTags=false,
   defaultDash=false,
   keepExistingStreams=false,
@@ -3233,9 +3236,24 @@ exports.StreamCopyToVod = async function({
   endTime=""
 }) {
   const objectId = name;
-  const abrProfile = R.clone(drm ?
-    require("../abr_profiles/abr_profile_live_to_vod_drm.js") :
-    require("../abr_profiles/abr_profile_live_to_vod.js"));
+  const clearProfile = require("../abr_profiles/abr_profile_live_to_vod.js");
+  const drmProfile = require("../abr_profiles/abr_profile_live_to_vod_drm.js");
+  const playoutFormatOptions = require("../abr_profiles/playout_formats.js");
+
+  if(playoutFormats) {
+    const invalid = playoutFormats.filter(format => !playoutFormatOptions[format]);
+    if(playoutFormats.length === 0 || invalid.length > 0) {
+      throw Error(`Invalid playoutFormats: ${invalid.join(", ") || "none given"}. Valid values: ${Object.keys(playoutFormatOptions).join(", ")}`);
+    }
+
+    drm = playoutFormats.some(format => !format.includes("clear"));
+  }
+
+  const abrProfile = R.clone(drm ? drmProfile : clearProfile);
+
+  if(playoutFormats) {
+    abrProfile.playout_formats = R.clone(R.pick(playoutFormats, playoutFormatOptions));
+  }
 
   const status = await this.StreamStatus({name, includeRecordingInfo: true, includeParams: true});
   const libraryId = status.libraryId;
