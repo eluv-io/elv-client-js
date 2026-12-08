@@ -3172,8 +3172,8 @@ exports.StreamListUrls = async function({siteId}={}) {
  * @param {string} targetObjectId - Object ID of the target VOD object
  * @param {string=} writeToken - Use this draft (by default 'finalize' is true and the object gets finalized)
  * @param {boolean=} drm - Enable DRM (default false). Ignored when playoutFormats is given
- * @param {Array<string>=} playoutFormats - Exact playout formats for the VOD offering, e.g. ["hls-clear", "hls-fairplay"].
- * DRM is enabled if any format is not clear. Defaults to the formats implied by drm
+ * @param {Array<string>=} playoutFormats - Playout formats for the VOD offering, e.g. ["hls-clear", "hls-fairplay"].
+ * Valid values are the keys of src/abr_profiles/playout_formats.js. DRM is enabled if any format is not clear
  * @param {boolean=} includeTags - Copy video tags from the live stream (default false)
  * @param {boolean=} defaultDash - Add a clear DASH default_dash offering for Chromecast (default false)
  * @param {boolean=} keepExistingStreams - Preserve existing target stream info, including thumbnails (default false)
