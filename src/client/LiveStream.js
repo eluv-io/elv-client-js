@@ -1008,6 +1008,7 @@ const StreamGenerateOffering = async({
 /**
  * Retrieve the running state of a live stream by object ID without reading main or edge metadata.
  * Special handling:
+ * - A running LRO uses custom.state for the recorder state when available
  * - LRO status 'terminated' is mapped to 'stopped'
  *
  * @methodGroup Live Stream
@@ -1033,7 +1034,8 @@ exports.StreamRunningState = async function({libraryId, objectId}) {
       throw {response, message: response.statusText || `HTTP ${response.status}`};
     }
     const lroStatus = await this.utils.ResponseToJson(response);
-    status.state = lroStatus.state === "terminated" ? "stopped" : lroStatus.state;
+    const state = lroStatus.state === "running" ? (lroStatus.custom?.state || lroStatus.state) : lroStatus.state;
+    status.state = state === "terminated" ? "stopped" : state;
     status.warnings = lroStatus.custom && lroStatus.custom.warnings;
     status.quality = lroStatus.custom && lroStatus.custom.quality;
     status.input_stats = lroStatus.custom && lroStatus.custom.input_stats;
