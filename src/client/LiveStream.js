@@ -18,6 +18,7 @@ const LRCProfile = require("../live_recording_config_profiles/live_recording_con
 const R = require("ramda");
 const UrlJoin = require("url-join");
 const URI = require("urijs");
+const PlayoutFormats = require("../abr_profiles/playout_formats.js");
 
 const MakeTxLessToken = async({client, libraryId, objectId, versionHash}) => {
   const tok = await client.authClient.AuthorizationToken({libraryId, objectId,
@@ -47,16 +48,7 @@ const Sleep = (ms) => {
   return new Promise(resolve => setTimeout(resolve, ms));
 };
 
-const VALID_PLAYOUT_FORMATS = [
-  "hls-sample-aes",
-  "hls-aes128",
-  "hls-fairplay",
-  "hls-widevine-cenc",
-  "hls-playready-cenc",
-  "dash-widevine",
-  "hls-clear",
-  "dash-clear"
-];
+const VALID_PLAYOUT_FORMATS = Object.keys(PlayoutFormats);
 
 /**
  * Converts a list of File objects into an array of file info objects suitable for upload.
@@ -3173,7 +3165,9 @@ exports.StreamListUrls = async function({siteId}={}) {
  * @param {string} name - Object ID or name of the live stream
  * @param {string} targetObjectId - Object ID of the target VOD object
  * @param {string=} writeToken - Use this draft (by default 'finalize' is true and the object gets finalized)
- * @param {boolean=} drm - Enable DRM (default false)
+ * @param {boolean=} drm - Enable DRM (default false). Ignored when playoutFormats is given
+ * @param {Array<string>=} playoutFormats - Playout formats for the VOD offering, e.g. ["hls-clear", "hls-fairplay"].
+ * Valid values are the keys of src/abr_profiles/playout_formats.js. DRM is enabled if any format is not clear
  * @param {boolean=} includeTags - Copy video tags from the live stream (default false)
  * @param {boolean=} defaultDash - Add a clear DASH default_dash offering for Chromecast (default false)
  * @param {boolean=} keepExistingStreams - Preserve existing target stream info, including thumbnails (default false)
@@ -3224,6 +3218,7 @@ exports.StreamCopyToVod = async function({
   targetObjectId,
   writeToken,
   drm=false,
+  playoutFormats,
   includeTags=false,
   defaultDash=false,
   keepExistingStreams=false,
@@ -3235,9 +3230,23 @@ exports.StreamCopyToVod = async function({
   endTime=""
 }) {
   const objectId = name;
-  const abrProfile = R.clone(drm ?
-    require("../abr_profiles/abr_profile_live_to_vod_drm.js") :
-    require("../abr_profiles/abr_profile_live_to_vod.js"));
+  const clearProfile = require("../abr_profiles/abr_profile_live_to_vod.js");
+  const drmProfile = require("../abr_profiles/abr_profile_live_to_vod_drm.js");
+
+  if(playoutFormats) {
+    const invalid = playoutFormats.filter(format => !PlayoutFormats[format]);
+    if(playoutFormats.length === 0 || invalid.length > 0) {
+      throw Error(`Invalid playoutFormats: ${invalid.join(", ") || "none given"}. Valid values: ${Object.keys(PlayoutFormats).join(", ")}`);
+    }
+
+    drm = playoutFormats.some(format => !format.includes("clear"));
+  }
+
+  const abrProfile = R.clone(drm ? drmProfile : clearProfile);
+
+  if(playoutFormats) {
+    abrProfile.playout_formats = R.clone(R.pick(playoutFormats, PlayoutFormats));
+  }
 
   const status = await this.StreamStatus({name, includeRecordingInfo: true, includeParams: true});
   const libraryId = status.libraryId;
