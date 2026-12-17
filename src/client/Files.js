@@ -422,7 +422,7 @@ exports.UploadFiles = async function({libraryId, objectId, writeToken, fileInfo,
       return result.jobs;
     });
     resumeJobIds.forEach((uploadId, i) => idJobMap.set(uploadId, uploadJobsResults[i]));
-    
+
   } else {
     const jobResponse = await this.CreateFileUploadJob({
       libraryId,
@@ -585,7 +585,22 @@ exports.UploadFiles = async function({libraryId, objectId, writeToken, fileInfo,
               throw error;
             }
 
-            await new Promise(resolve => setTimeout(resolve, 10 * retries * 1000));
+            // Wait before retrying, but end the wait early if the upload is cancelled
+            await new Promise(resolve => {
+              const onAbort = () => {
+                clearTimeout(timeout);
+                resolve();
+              };
+
+              const timeout = setTimeout(() => {
+                if(signal) { signal.removeEventListener("abort", onAbort); }
+                resolve();
+              }, 10 * retries * 1000);
+
+              if(signal) { signal.addEventListener("abort", onAbort, {once: true}); }
+            });
+
+            CheckAborted();
           }
         } while(!succeeded && retries < 10);
 
