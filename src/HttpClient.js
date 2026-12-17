@@ -122,8 +122,10 @@ class HttpClient {
       headers: this.RequestHeaders(bodyType, headers)
     };
 
-    // fetch() throws on anything that is not a real AbortSignal
-    if(signal instanceof AbortSignal) {
+    // Duck-type the signal rather than using instanceof AbortSignal: the global may not exist
+    // (Node < 15, old browsers), and signals from polyfills or other frames fail instanceof.
+    // Only forward something that looks like a signal, since fetch() rejects other values.
+    if(signal && typeof signal === "object" && typeof signal.aborted === "boolean") {
       fetchParameters.signal = signal;
     }
 
