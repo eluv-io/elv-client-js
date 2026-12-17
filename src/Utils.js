@@ -818,11 +818,7 @@ const Utils = {
   },
 
   /**
-   * Build an error to throw when an operation is cancelled through an AbortSignal.
-   *
-   * Uses a plain Error with name "AbortError" rather than DOMException, which is not a global before Node 17.
-   * The name is always "AbortError" so callers can rely on err.name to tell a cancellation from a failure;
-   * a custom reason passed to controller.abort(reason) is attached as err.cause.
+   * AbortError usable without DOMException (Node < 17). signal.reason is set as cause.
    *
    * @methodGroup Miscellaneous
    * @namedParams
