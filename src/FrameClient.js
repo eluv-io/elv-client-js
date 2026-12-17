@@ -150,7 +150,7 @@ class FrameClient {
     const requestId = Id.next();
 
     if(signal && signal.aborted) {
-      throw new DOMException("Aborted", "AbortError");
+      throw Utils.AbortError({signal});
     }
 
     let callbackId;
@@ -216,7 +216,7 @@ class FrameClient {
       if(signal) {
         abortListener = () => {
           RemoveListeners();
-          reject(new DOMException("Aborted", "AbortError"));
+          reject(Utils.AbortError({signal}));
         };
 
         signal.addEventListener("abort", abortListener, {once: true});

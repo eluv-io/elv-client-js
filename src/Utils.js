@@ -815,6 +815,31 @@ const Utils = {
   // Alias for HLSJSSettings
   LiveHLSJSSettings({lowLatency=false, ultraLowLatency=false}) {
     return Utils.HLSJSSettings({profile: ultraLowLatency ? "ull" : lowLatency ? "ll" : "default"});
+  },
+
+  /**
+   * Build an error to throw when an operation is cancelled through an AbortSignal.
+   *
+   * Uses a plain Error with name "AbortError" rather than DOMException, which is not a global before Node 17.
+   * The name is always "AbortError" so callers can rely on err.name to tell a cancellation from a failure;
+   * a custom reason passed to controller.abort(reason) is attached as err.cause.
+   *
+   * @methodGroup Miscellaneous
+   * @namedParams
+   * @param {AbortSignal=} signal - The signal that was aborted
+   * @param {string=} message - Error message
+   *
+   * @returns {Error} - Error with name "AbortError"
+   */
+  AbortError({signal, message="Aborted"}={}) {
+    const error = new Error(message);
+    error.name = "AbortError";
+
+    if(signal && signal.reason !== undefined) {
+      error.cause = signal.reason;
+    }
+
+    return error;
   }
 };
 

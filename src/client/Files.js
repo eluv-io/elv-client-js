@@ -120,7 +120,7 @@ exports.UploadFilesFromS3 = async function({
   // copying from S3
   const CheckAborted = () => {
     if(signal && signal.aborted) {
-      throw new DOMException("Upload aborted", "AbortError");
+      throw Utils.AbortError({signal, message: "Upload aborted"});
     }
   };
 
@@ -319,7 +319,7 @@ exports.UploadFiles = async function({libraryId, objectId, writeToken, fileInfo,
 
   const CheckAborted = () => {
     if(signal && signal.aborted) {
-      throw new DOMException("Upload aborted", "AbortError");
+      throw Utils.AbortError({signal, message: "Upload aborted"});
     }
   };
 
