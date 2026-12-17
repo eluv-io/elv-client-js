@@ -18,6 +18,7 @@ const LRCProfile = require("../live_recording_config_profiles/live_recording_con
 const R = require("ramda");
 const UrlJoin = require("url-join");
 const URI = require("urijs");
+const PlayoutFormats = require("../abr_profiles/playout_formats.js");
 
 const MakeTxLessToken = async({client, libraryId, objectId, versionHash}) => {
   const tok = await client.authClient.AuthorizationToken({libraryId, objectId,
@@ -27,20 +28,27 @@ const MakeTxLessToken = async({client, libraryId, objectId, versionHash}) => {
   return tok;
 };
 
+// Classify node connectivity errors so stream state becomes 'unreachable'
+const IsNodeUnreachable = (error, seen=new Set()) => {
+  if(!error || seen.has(error)) return false;
+  seen.add(error);
+
+  if(typeof error === "string") {
+    return /\b(?:ETIMEDOUT|ESOCKETTIMEDOUT|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|ERR_TOO_MANY_REDIRECTS|UND_ERR_(?:CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|SOCKET))\b|timed?\s*out|timeout|failed to fetch|fetch failed|network\s*error|connection (?:refused|reset)|socket hang up|host unreachable|no route to host|too many redirects|maximum redirect|redirect (?:count exceeded|loop)/i.test(error);
+  }
+
+  // Gateway errors - uncreachable upstream
+  if([408, 504].includes(Number(error.status || error.statusCode))) return true;
+
+  return ["code", "name", "type", "message", "statusText", "cause", "error", "response", "body"]
+    .some(key => IsNodeUnreachable(error[key], seen));
+};
+
 const Sleep = (ms) => {
   return new Promise(resolve => setTimeout(resolve, ms));
 };
 
-const VALID_PLAYOUT_FORMATS = [
-  "hls-sample-aes",
-  "hls-aes128",
-  "hls-fairplay",
-  "hls-widevine-cenc",
-  "hls-playready-cenc",
-  "dash-widevine",
-  "hls-clear",
-  "dash-clear"
-];
+const VALID_PLAYOUT_FORMATS = Object.keys(PlayoutFormats);
 
 /**
  * Converts a list of File objects into an array of file info objects suitable for upload.
@@ -143,11 +151,11 @@ const GetNodeFromStreamData = async ({client, url, nodeId, nodeApi}) => {
   return {node, endpoint, streamHref};
 };
 
-const CueInfo = async ({eventId, status}) => {
+const CueInfo = async function({eventId, status}) {
   let cues;
   try {
     const lroStatusResponse = await this.utils.ResponseToJson(
-      await HttpClient.Fetch(status.lro_status_url)
+      await HttpClient.Fetch(status.lroStatusUrl)
     );
     cues = lroStatusResponse.custom.cues;
   } catch(error) {
@@ -197,6 +205,10 @@ const CueInfo = async ({eventId, status}) => {
  * @param {boolean=} options.linkToSite - If enabled, will create a link in the live stream site
  * @param {boolean=} options.initializeDrm - If enabled, will initialize DRM for the object
  * @param {string=} options.ingressNodeId - ID of the ingress node used for stream allocation (required for non-public nodes)
+ * @param {Object=} options.metadata - Additional metadata to merge into the live stream object metadata
+ * @param {Array<string>=} options.tags - Fabric tags to associate with the live stream
+ * @param {Array<string>=} options.groups - Fabric content group IDs to associate with the live stream. Distinct from access groups.
+ * @param {Object<string, string>=} options.queryFields - Fabric query fields to associate with the live stream
  *
  * @return {Promise<Object>} - Object containing objectId, libraryId, writeToken, and hash if finalized
  */
@@ -212,10 +224,25 @@ exports.StreamCreate = async function({
   const existingObject = !!objectId;
   let contentType;
   let adminGroups = options.accessGroups ?? [];
+  const customMetadata = options.metadata === undefined ? {} : options.metadata;
+  const {tags, groups, queryFields} = options;
 
-  // Retrieve live stream content type
+  if(typeof customMetadata !== "object" || Array.isArray(customMetadata)) {
+    throw Error("Stream metadata must be an object");
+  }
+
+  if(customMetadata.public !== undefined && (customMetadata.public === null || typeof customMetadata.public !== "object" || Array.isArray(customMetadata.public))) {
+    throw Error("Stream public metadata must be an object");
+  }
+
+  if(customMetadata.public?.asset_metadata !== undefined && (customMetadata.public.asset_metadata === null || typeof customMetadata.public.asset_metadata !== "object" || Array.isArray(customMetadata.public.asset_metadata))) {
+    throw Error("Stream public asset metadata must be an object");
+  }
+
+  // Retrieve the live stream content type
+  let tenantId;
   try {
-    const tenantId = await this.userProfileClient.TenantContractId();
+    tenantId = await this.userProfileClient.TenantContractId();
 
     const tenantMeta = await this.ContentObjectMetadata({
       libraryId: tenantId.replace("iten", "ilib"),
@@ -236,12 +263,17 @@ exports.StreamCreate = async function({
     adminGroups = adminGroups.concat(tenantContentAdminGroup ?? []);
 
     contentType = tenantMeta.content_types?.live_stream;
-
-    if(!contentType) {
-      throw new Error(`No content type configured for tenant ${tenantId}`);
-    }
   } catch(error) {
     console.error("Unable to load tenant data", error);
+  }
+
+  // When creating on an existing object preserve its content type if set
+  const currentType = objectId
+    ? (await this.ContentObject({libraryId, objectId})).type
+    : null;
+
+  if(!currentType && !contentType) {
+    throw new Error("No live stream content type set for tenant");
   }
 
   let editResponse;
@@ -249,7 +281,8 @@ exports.StreamCreate = async function({
      // Edit existing object
      editResponse = await this.EditContentObject({
       libraryId,
-      objectId
+      objectId,
+      options: currentType ? {} : {type: contentType} // Preserve existing object content type
     });
 
      // If no new URL is provided, use value from saved config
@@ -265,7 +298,10 @@ exports.StreamCreate = async function({
     editResponse = await this.CreateContentObject({
       libraryId,
       options: {
-        type: contentType
+        type: contentType,
+        tags,
+        groups,
+        queryFields
       }
     });
     objectId = editResponse.objectId;
@@ -273,14 +309,27 @@ exports.StreamCreate = async function({
 
   const {writeToken} = editResponse;
   const {
-    accessGroup,
-    name=defaultName,
     displayTitle,
     description,
     permission="editable",
     ingressNodeId,
     initializeDrm=true
   } = options;
+  const name = options.name ?? customMetadata.public?.name ?? defaultName;
+
+  if(existingObject) {
+    if(tags !== undefined) {
+      await this.SetContentObjectTags({libraryId, objectId, writeToken, tags});
+    }
+
+    if(groups !== undefined) {
+      await this.SetContentObjectGroups({libraryId, objectId, writeToken, groups});
+    }
+
+    if(queryFields !== undefined) {
+      await this.SetContentObjectQueryFields({libraryId, objectId, writeToken, queryFields});
+    }
+  }
 
   if(!liveRecordingConfig) {
     liveRecordingConfig = {};
@@ -300,21 +349,21 @@ exports.StreamCreate = async function({
   // Add access group permissions
   await Promise.all(
     adminGroups.filter(el => !!el).map(async(group) => {
-      if(!group) { return; }
-
-      await
-        this.AddContentObjectGroupPermission({
+      try {
+        await this.AddContentObjectGroupPermission({
           objectId,
           groupAddress: group,
           permission: "manage"
         });
+      } catch(error) {
+        console.error(`Failed to add access group permission for ${group}`, error);
+      }
     })
   );
 
-  const metadata = {
+  const generatedMetadata = {
     public: {
       name,
-      description,
       asset_metadata: {
         display_title: displayTitle || name,
         title: name || displayTitle || defaultName,
@@ -324,6 +373,22 @@ exports.StreamCreate = async function({
       }
     }
   };
+  const metadata = R.mergeDeepRight(generatedMetadata, customMetadata);
+
+  // Explicit options take precedence over custom metadata
+  metadata.public.name = name;
+  if(options.name !== undefined) {
+    metadata.public.asset_metadata.title = name;
+    metadata.public.asset_metadata.slug = slugify(name);
+  }
+
+  if(displayTitle !== undefined) {
+    metadata.public.asset_metadata.display_title = displayTitle;
+  }
+
+  if(description !== undefined) {
+    metadata.public.description = description;
+  }
 
   const currentLiveRecordingConfig = await this.ContentObjectMetadata({
     libraryId,
@@ -344,14 +409,41 @@ exports.StreamCreate = async function({
     metadata
   });
 
+  // If the profile is changing, only carry over name and url so stale
+  // settings from the old profile are cleared
+  const changingProfile = liveRecordingConfig?.name && liveRecordingConfig.name !== oldProfile;
+  const baseLiveRecordingConfig = changingProfile ?
+    R.pick(["url", "name"], currentLiveRecordingConfig) :
+    currentLiveRecordingConfig;
+
   // Full overwrite avoids the server-side merge mixing streams from the old and new profile
   await this.ReplaceMetadata({
     libraryId,
     objectId,
     writeToken,
     metadataSubtree: "live_recording_config",
-    metadata: R.mergeDeepRight(currentLiveRecordingConfig, liveRecordingConfig)
+    metadata: R.mergeDeepRight(baseLiveRecordingConfig, liveRecordingConfig)
   });
+
+  if(changingProfile) {
+    // Clear live_recording and live_recording_overrides so stale settings from the
+    // previous profile don't persist, matching StreamApplyProfile
+    await this.ReplaceMetadata({
+      libraryId,
+      objectId,
+      writeToken,
+      metadataSubtree: "live_recording",
+      metadata: {}
+    });
+
+    await this.ReplaceMetadata({
+      libraryId,
+      objectId,
+      writeToken,
+      metadataSubtree: "live_recording_overrides",
+      metadata: {}
+    });
+  }
 
   try {
     await this.CreateLinks({
@@ -914,16 +1006,66 @@ const StreamGenerateOffering = async({
 };
 
 /**
+ * Retrieve the running state of a live stream by object ID without reading main or edge metadata.
+ * Special handling:
+ * - A running LRO uses custom.state for the recorder state when available
+ * - LRO status 'terminated' is mapped to 'stopped'
+ *
+ * @methodGroup Live Stream
+ * @namedParams
+ * @param {string} libraryId - Library ID of the live stream object
+ * @param {string} objectId - Object ID of the live stream
+ * @returns {Promise<Object>} - State, lroStatusUrl, warnings, quality, input_stats and recordingStatus.
+ */
+exports.StreamRunningState = async function({libraryId, objectId}) {
+  ValidatePresence("libraryId", libraryId);
+  ValidateObject(objectId);
+
+  const status = {};
+  try {
+    status.lroStatusUrl = await this.FabricUrl({
+      libraryId,
+      objectId,
+      call: "live/status"
+    });
+
+    const response = await HttpClient.Fetch(status.lroStatusUrl);
+    if(response.ok === false) {
+      throw {response, message: response.statusText || `HTTP ${response.status}`};
+    }
+    const lroStatus = await this.utils.ResponseToJson(response);
+    const state = lroStatus.state === "running" ? (lroStatus.custom?.state || lroStatus.state) : lroStatus.state;
+    status.state = state === "terminated" ? "stopped" : state;
+    status.warnings = lroStatus.custom && lroStatus.custom.warnings;
+    status.quality = lroStatus.custom && lroStatus.custom.quality;
+    status.input_stats = lroStatus.custom && lroStatus.custom.input_stats;
+    if(lroStatus.custom && lroStatus.custom.status) {
+      status.recordingStatus = lroStatus.custom.status;
+    }
+  } catch(error) {
+    console.log("LRO Status (failed): ", error.response?.statusCode);
+    status.state = IsNodeUnreachable(error) ? "unreachable" : "stopped";
+    status.error = error.response || error.message || error;
+  }
+
+  return status;
+};
+
+/**
  * Retrieve the status of the current live stream session
  *
  * @methodGroup Live Stream
  * @namedParams
- * @param {string} name - Object ID or name of the live stream object
- * @param {boolean=} showParams - If specified, will return recording_params with status
+ * @param {string} name - Object ID of the stream object
+ * @param {boolean=} includeParams=false - return recording_params (requires includeRecordingInfo)
+ * @param {boolean=} includeRecordingInfo=false - Retrieve edge metadata and include recording details
+ * @param {string=} libraryId - Library ID of the live stream object (skips lookup if present)
+ * @param {Object=} mainMeta - Main object metadata (skips lookup if present)
  * States:
  * unconfigured    - no live_recording_config
  * uninitialized   - no live_recording config generated
  * inactive        - live_recording config initialized but no 'edge write token'
+ * unreachable     - ingest node is down or unreachable
  * stopped         - edge-write-token but not started
  * starting        - LRO running but no source data yet
  * running         - stream is running and producing output
@@ -931,16 +1073,16 @@ const StreamGenerateOffering = async({
  *
  * @return {Promise<Object>} - The status response for the object, as well as logs, warnings and errors from the master initialization
  */
-exports.StreamStatus = async function({name, showParams=false, writeToken}) {
+exports.StreamStatus = async function({name, writeToken, libraryId, mainMeta, includeRecordingInfo=false, includeParams=false}) {
   let objectId = name;
   let status = {name: name};
 
   try {
-    let libraryId = await this.ContentObjectLibraryId({objectId});
+    libraryId = libraryId || await this.ContentObjectLibraryId({objectId});
     status.libraryId = libraryId;
     status.objectId = objectId;
 
-    let mainMeta = await this.ContentObjectMetadata({
+    mainMeta = mainMeta || await this.ContentObjectMetadata({
       libraryId,
       objectId,
       writeToken,
@@ -986,121 +1128,95 @@ exports.StreamStatus = async function({name, showParams=false, writeToken}) {
       return status;
     }
 
-    this.RecordWriteToken({writeToken: edgeWriteToken, fabricNodeUrl: fabURI});
-
     status.edgeWriteToken = edgeWriteToken;
     status.streamId = edgeWriteToken; // By convention the stream ID is its write token
-    let edgeMeta;
-    try {
-      edgeMeta = await this.CallBitcodeMethod({
-        libraryId: libraryId,
-        objectId: objectId,
-        method: "/live/meta",
-        constant: true
-      });
-    } catch(error) {
-      if(error.message && error.message.includes("ERR_TOO_MANY_REDIRECTS")) {
-        console.error("Redirect loop detected when trying to read metadata.");
-        status.state = "unavailable";
-      } else {
-        console.error("Unable to read edge write token metadata. Has token been deleted?", error);
-        status.state = "inactive";
+    if(includeRecordingInfo) {
+      let edgeMeta;
+      try {
+        edgeMeta = await this.CallBitcodeMethod({
+          libraryId: libraryId,
+          objectId: objectId,
+          method: "/live/meta",
+          constant: true
+        });
+      } catch(error) {
+        if(IsNodeUnreachable(error)) {
+          status.state = "unreachable";
+          status.error = error.response || error.message || error;
+        } else {
+          console.error("Unable to read edge write token metadata. Has token been deleted?", error);
+          status.state = "inactive";
+        }
+
+        return status;
       }
 
-      return status;
-    }
+      status.edgeMetaSize = JSON.stringify(edgeMeta || "").length;
 
-    status.edgeMetaSize = JSON.stringify(edgeMeta || "").length;
+      // If a stream has never been started return state 'inactive'
+      if(edgeMeta.live_recording === undefined ||
+        edgeMeta.live_recording.recordings === undefined ||
+        edgeMeta.live_recording.recordings.recording_sequence === undefined) {
+        // StreamStartOrStopOrReset relies on the state being 'stopped' before launching the LRO - and so this state cannot be changed to 'inactive'
+        status.state = "stopped";
+        return status;
+      }
 
-    // If a stream has never been started return state 'inactive'
-    if(edgeMeta.live_recording === undefined ||
-      edgeMeta.live_recording.recordings === undefined ||
-      edgeMeta.live_recording.recordings.recording_sequence === undefined) {
-      // StreamStartOrStopOrReset relies on the state being 'stopped' before launching the LRO - and so this state cannot be changed to 'inactive'
-      status.state = "stopped";
-      return status;
-    }
+      let recordings = edgeMeta.live_recording.recordings;
+      status.recordingPeriodSequence = recordings.recording_sequence;
 
-    let recordings = edgeMeta.live_recording.recordings;
-    status.recordingPeriodSequence = recordings.recording_sequence;
+      let sequence = recordings.recording_sequence;
+      let period = recordings.live_offering[sequence - 1];
 
-    let sequence = recordings.recording_sequence;
-    let period = recordings.live_offering[sequence - 1];
+      let tlro = period.live_recording_handle;
+      status.tlro = tlro;
 
-    let tlro = period.live_recording_handle;
-    status.tlro = tlro;
+      let videoLastFinalizationTimeEpochSec = -1;
+      let videoFinalizedParts = 0;
+      let sinceLastFinalize = -1;
+      if(period.finalized_parts_info && period.finalized_parts_info.video && period.finalized_parts_info.video.last_finalization_time) {
+        videoLastFinalizationTimeEpochSec = period.finalized_parts_info.video.last_finalization_time / 1000000;
+        videoFinalizedParts = period.finalized_parts_info.video.n_parts;
+        sinceLastFinalize = Math.floor(new Date().getTime() / 1000) - videoLastFinalizationTimeEpochSec;
+      }
 
-    let videoLastFinalizationTimeEpochSec = -1;
-    let videoFinalizedParts = 0;
-    let sinceLastFinalize = -1;
-    if(period.finalized_parts_info && period.finalized_parts_info.video && period.finalized_parts_info.video.last_finalization_time) {
-      videoLastFinalizationTimeEpochSec = period.finalized_parts_info.video.last_finalization_time / 1000000;
-      videoFinalizedParts = period.finalized_parts_info.video.n_parts;
-      sinceLastFinalize = Math.floor(new Date().getTime() / 1000) - videoLastFinalizationTimeEpochSec;
-    }
+      const recordingPeriod = {
+        activationTimeEpochSec: period.recording_start_time_epoch_sec,
+        startTimeEpochSec: period.start_time_epoch_sec,
+        startTimeText: new Date(period.start_time_epoch_sec * 1000).toLocaleString(),
+        endTimeEpochSec: period.end_time_epoch_sec,
+        endTimeText: period.end_time_epoch_sec === 0 ? null : new Date(period.end_time_epoch_sec * 1000).toLocaleString(),
+        videoParts: videoFinalizedParts,
+        videoLastPartFinalizedEpochSec: videoLastFinalizationTimeEpochSec,
+        videoSinceLastFinalizeSec: sinceLastFinalize
+      };
+      status.recordingPeriod = recordingPeriod;
 
-    const recordingPeriod = {
-      activationTimeEpochSec: period.recording_start_time_epoch_sec,
-      startTimeEpochSec: period.start_time_epoch_sec,
-      startTimeText: new Date(period.start_time_epoch_sec * 1000).toLocaleString(),
-      endTimeEpochSec: period.end_time_epoch_sec,
-      endTimeText: period.end_time_epoch_sec === 0 ? null : new Date(period.end_time_epoch_sec * 1000).toLocaleString(),
-      videoParts: videoFinalizedParts,
-      videoLastPartFinalizedEpochSec: videoLastFinalizationTimeEpochSec,
-      videoSinceLastFinalizeSec: sinceLastFinalize
-    };
-    status.recordingPeriod = recordingPeriod;
+      status.insertions = [];
+      if((edgeMeta.live_recording.playout_config.interleaves != undefined) &&
+        (edgeMeta.live_recording.playout_config.interleaves[sequence] != undefined)) {
+        let insertions = edgeMeta.live_recording.playout_config.interleaves[sequence];
+        for(let i = 0; i < insertions.length; i ++) {
+          let insertionTimeSinceEpoch = recordingPeriod.startTimeEpochSec + insertions[i].insertion_time;
+          status.insertions[i] = {
+            insertionTimeSinceStart: insertions[i].insertion_time,
+            insertionTime: new Date(insertionTimeSinceEpoch * 1000).toISOString(),
+            insertionTimeLocal: new Date(insertionTimeSinceEpoch * 1000).toLocaleString(),
+            target: insertions[i].playout};
+        }
+      }
 
-    status.lroStatusUrl = await this.FabricUrl({
-      libraryId: libraryId,
-      objectId: objectId,
-      writeToken: edgeWriteToken,
-      call: "live/status"
-    });
-
-    status.insertions = [];
-    if((edgeMeta.live_recording.playout_config.interleaves != undefined) &&
-      (edgeMeta.live_recording.playout_config.interleaves[sequence] != undefined)) {
-      let insertions = edgeMeta.live_recording.playout_config.interleaves[sequence];
-      for(let i = 0; i < insertions.length; i ++) {
-        let insertionTimeSinceEpoch = recordingPeriod.startTimeEpochSec + insertions[i].insertion_time;
-        status.insertions[i] = {
-          insertionTimeSinceStart: insertions[i].insertion_time,
-          insertionTime: new Date(insertionTimeSinceEpoch * 1000).toISOString(),
-          insertionTimeLocal: new Date(insertionTimeSinceEpoch * 1000).toLocaleString(),
-          target: insertions[i].playout};
+      if(includeParams) {
+        status.recordingParams = edgeMeta.live_recording.recording_config.recording_params;
       }
     }
 
-    if(showParams) {
-      status.recordingParams = edgeMeta.live_recording.recording_config.recording_params;
-    }
-
-    let state = "stopped";
-    let lroStatus = "";
-    try {
-      lroStatus = await this.utils.ResponseToJson(
-        await HttpClient.Fetch(status.lroStatusUrl)
-      );
-      state = lroStatus.state;
-      status.warnings = lroStatus.custom && lroStatus.custom.warnings;
-      status.quality = lroStatus.custom && lroStatus.custom.quality;
-      status.input_stats = lroStatus.custom && lroStatus.custom.input_stats;
-      if(lroStatus.custom && lroStatus.custom.status) {
-        status.recordingStatus = lroStatus.custom.status;
-      }
-    } catch(error) {
-      console.log("LRO Status (failed): ", error.response?.statusCode);
-      status.state = "stopped";
-      status.error = error.response || error.message;
+    // Merge running 'status' into existing stream 'status'
+    Object.assign(status, await this.StreamRunningState({libraryId, objectId}));
+    if(status.error) {
       return status;
     }
-
-    // Convert LRO 'state' to desired 'state'
-    if(state == "terminated") {
-      state = "stopped"; // The LRO reports 'terminated' which for the recording means 'stopped'
-    }
-    status.state = state;
+    const state = status.state;
 
     const retrievePlayoutOptions = false; // PENDING(SS) make this a function argument if useful for the API
     if(retrievePlayoutOptions && state === "running") {
@@ -1220,13 +1336,12 @@ exports.StreamStartRecording = async function({name, start=false}) {
     fabURI = "https://" + fabURI;
   }
 
-  this.SetNodes({fabricURIs: [fabURI]});
-
   console.log("Node URI", fabURI, "ID", liveRecording.fabric_config.ingress_node_id);
 
   let response = await this.EditContentObject({
     libraryId: libraryId,
-    objectId: objectId
+    objectId: objectId,
+    nodeUrl: fabURI
   });
   const edgeToken = response.write_token;
   console.log("Edge token:", edgeToken);
@@ -1236,7 +1351,8 @@ exports.StreamStartRecording = async function({name, start=false}) {
   */
   response = await this.EditContentObject({
     libraryId: libraryId,
-    objectId: objectId
+    objectId: objectId,
+    nodeUrl: fabURI
   });
   let writeToken = response.write_token;
 
@@ -1287,6 +1403,117 @@ exports.StreamStartRecording = async function({name, start=false}) {
 };
 
 /**
+ * Stop the current live recording and start a new one with a new edge write token.
+ * The main object is finalized only once.
+ *
+ * @methodGroup Live Stream
+ * @namedParams
+ * @param {string} name - Object ID or name of the live stream object
+ *
+ * @return {Promise<Object>} - The status response for the new recording session
+ */
+exports.StreamRestartRecording = async function({name}) {
+  let status = await this.StreamStatus({name});
+  const oldEdgeWriteToken = status?.edgeWriteToken;
+
+  if(!oldEdgeWriteToken) {
+    throw new Error("Unable to restart stream - no active recording session");
+  }
+
+  if(["running", "starting", "stalled"].includes(status.state)) {
+    status = await this.StreamStartOrStopOrReset({name, op: "stop"});
+  }
+
+  const IsStopped = currentStatus =>
+    currentStatus?.state === "stopped" &&
+    !currentStatus.error &&
+    currentStatus.edgeWriteToken === oldEdgeWriteToken;
+
+  if(!IsStopped(status)) {
+    throw new Error(`Unable to restart stream - current LRO did not stop definitively (state: ${status?.state || "unknown"})`);
+  }
+
+  const {libraryId, objectId, fabricApi} = status;
+  if(!fabricApi) {
+    throw new Error("Unable to restart stream - ingress node API is unavailable");
+  }
+
+  let mainWriteToken;
+  let newEdgeWriteToken;
+  let mainObjectFinalizeStarted = false;
+
+  try {
+    ({writeToken: mainWriteToken} = await this.EditContentObject({
+      libraryId,
+      objectId,
+      nodeUrl: fabricApi
+    }));
+
+    ({writeToken: newEdgeWriteToken} = await this.EditContentObject({
+      libraryId,
+      objectId,
+      nodeUrl: fabricApi
+    }));
+
+    await this.MergeMetadata({
+      libraryId,
+      objectId,
+      writeToken: mainWriteToken,
+      metadata: {
+        live_recording: {
+          status: {
+            edge_write_token: newEdgeWriteToken,
+            state: "active"
+          },
+          fabric_config: {
+            edge_write_token: newEdgeWriteToken
+          }
+        }
+      }
+    });
+
+    // Verify the old LRO is definitively stopped before publishing and deleting the old token.
+    status = await this.StreamStatus({name});
+    if(!IsStopped(status)) {
+      throw new Error(`Unable to restart stream - current LRO stop could not be confirmed (state: ${status?.state || "unknown"})`);
+    }
+    mainObjectFinalizeStarted = true;
+    const finalizeResponse = await this.FinalizeContentObject({
+      libraryId,
+      objectId,
+      writeToken: mainWriteToken,
+      commitMessage: `Restart stream with edge write token ${newEdgeWriteToken}`
+    });
+
+    try {
+      await this.DeleteWriteToken({writeToken: oldEdgeWriteToken});
+    } catch(error) {
+      this.Log(`Unable to delete old edge write token ${oldEdgeWriteToken}: ${error.message}`, true);
+    }
+
+    const restartedStatus = await this.StreamStartOrStopOrReset({name, op: "start"});
+    return {
+      ...restartedStatus,
+      hash: finalizeResponse.hash
+    };
+  } catch(error) {
+    // Before main-object finalization begins, both new drafts are safe to discard and the old
+    // stopped recording remains referenced by the published object.
+    if(!mainObjectFinalizeStarted) {
+      for(const writeToken of [newEdgeWriteToken, mainWriteToken].filter(Boolean)) {
+        try {
+          await this.DeleteWriteToken({writeToken});
+        } catch(cleanupError) {
+          this.Log(`Unable to clean up restart write token ${writeToken}: ${cleanupError.message}`, true);
+        }
+      }
+    }
+
+    throw error;
+  }
+};
+
+/**
  * Start, stop or reset a stream within the current session (current edge write token)
  *
  * @methodGroup Live Stream
@@ -1304,7 +1531,7 @@ exports.StreamStartRecording = async function({name, start=false}) {
 */
 exports.StreamStartOrStopOrReset = async function({name, op}) {
   try {
-    let status = await this.StreamStatus({name});
+    let status = await this.StreamStatus({name, includeRecordingInfo: true});
     if(status.state != "stopped") {
       if(op === "start") {
         status.error = "Unable to start stream - state: " + status.state;
@@ -1358,6 +1585,34 @@ exports.StreamStartOrStopOrReset = async function({name, op}) {
       });
     } catch(error) {
       console.log("LRO Start (failed): ", error);
+
+      // Check for unsupported input conditions before returning
+      // generic "LRO start failed - must create a stream first" error
+      try {
+        const configMeta = await this.ContentObjectMetadata({
+          libraryId: status.libraryId,
+          objectId: status.objectId,
+          metadataSubtree: "live_recording_config",
+          select: [
+            "probe_info",
+            "input_stream_info"
+          ]
+        });
+
+        const probeInfo = configMeta?.probe_info || configMeta?.input_stream_info;
+        const unsupportedAudio = (probeInfo?.streams || [])
+          .find(stream => stream.codec_type === "audio" && stream.sample_rate === 44100);
+
+        if(unsupportedAudio) {
+          return {
+            state: status.state,
+            error: "Unsupported audio sample rate: 44.1 kHz. Only 48 kHz audio is supported."
+          };
+        }
+      } catch(probeError) {
+        console.error("Unable to check audio sample rate", probeError);
+      }
+
       return {
         state: status.state,
         error: "LRO start failed - must create a stream first"
@@ -1407,8 +1662,6 @@ exports.StreamStopRecording = async function({name}) {
       fabURI = "https://" + fabURI;
     }
 
-    this.SetNodes({fabricURIs: [fabURI]});
-
     const metaEdgeWriteToken = mainMeta.live_recording.fabric_config.edge_write_token;
 
     if(!metaEdgeWriteToken) {
@@ -1446,7 +1699,8 @@ exports.StreamStopRecording = async function({name}) {
 
     const {writeToken} = await this.EditContentObject({
       libraryId: libraryId,
-      objectId: objectId
+      objectId: objectId,
+      nodeUrl: fabURI
     });
 
     // Set stop time and inactive state
@@ -1541,7 +1795,7 @@ exports.StreamInitialize = async function({
       return {};
     }
 
-    res = await this.StreamSetOfferingAndDRM({
+    return await this.StreamSetOfferingAndDRM({
       name,
       typeAbrMaster,
       typeLiveStream,
@@ -1550,8 +1804,6 @@ exports.StreamInitialize = async function({
       writeToken,
       finalize
     });
-
-    return res;
   } catch(error) {
     console.error("Unable to intitialize stream", error);
   }
@@ -1582,7 +1834,7 @@ exports.StreamSetOfferingAndDRM = async function({
   writeToken,
   finalize=true
 }) {
-  let status = await this.StreamStatus({name});
+  let status = await this.StreamStatus({name, writeToken});
   console.log('StreamSetOfferingAndDrm', status)
   const validStates = ["uninitialized", "inactive", "stopped", "unconfigured", "initialized"];
   if(!validStates.includes(status.state)) {
@@ -2287,8 +2539,12 @@ exports.StreamApplyProfile = async function({
     metadataSubtree: "live_recording_config"
   }) || {};
 
-  // Only preserve stream-identity fields from the current config; all technical settings come from the new profile
-  const preservedConfig = R.pick(["url", "name"], currentConfig);
+  // Only preserve stream-identity fields and probe data from the current config; all technical settings come from the new profile
+  // A profile's own input_stream_info replaces the stream's probe so a stale one can't win
+  const preservedFields = profile.input_stream_info ?
+    ["url", "name"] :
+    ["url", "name", "probe_info", "input_stream_info"];
+  const preservedConfig = R.pick(preservedFields, currentConfig);
   const config = R.mergeDeepRight(preservedConfig, profile);
 
   const currentProfileName = await this.ContentObjectMetadata({
@@ -2324,14 +2580,31 @@ exports.StreamApplyProfile = async function({
     metadata: {}
   });
 
-  // If input_stream_info is available, regenerate live_recording from the new profile now
-  if(config.input_stream_info) {
+  // If probe data is available, regenerate live_recording from the new profile now
+  const probe = config.probe_info || config.input_stream_info;
+  if(probe) {
     await this.StreamConfig({
       name: objectId,
       liveRecordingConfig: config,
-      inputStreamInfo: config.input_stream_info,
+      inputStreamInfo: probe,
       writeToken: streamWriteToken,
       finalize: false
+    });
+
+    // Keep input_stream_info as the only probe; StreamConfig rewrites probe_info
+    await this.ReplaceMetadata({
+      libraryId,
+      objectId,
+      writeToken: streamWriteToken,
+      metadataSubtree: "live_recording_config/input_stream_info",
+      metadata: probe
+    });
+
+    await this.DeleteMetadata({
+      libraryId,
+      objectId,
+      writeToken: streamWriteToken,
+      metadataSubtree: "live_recording_config/probe_info"
     });
   }
 
@@ -2885,13 +3158,22 @@ exports.StreamListUrls = async function({siteId}={}) {
  * - for an event stream, make sure the TTL is long enough to allow running the live-to-vod command before the beginning of the recording expires
  * - for 24/7 streams, make sure to reset the stream before the desired recording (as to create a new recording period) and have the TTL long enough
  *  to allow running the live-to-vod command before the beginning of the recording expires.
- * - startTime and endTime are not currently implemented by this method
  *
  *
  * @methodGroup Live Stream
  * @namedParams
  * @param {string} name - Object ID or name of the live stream
  * @param {string} targetObjectId - Object ID of the target VOD object
+ * @param {string=} writeToken - Use this draft (by default 'finalize' is true and the object gets finalized)
+ * @param {boolean=} drm - Enable DRM (default false). Ignored when playoutFormats is given
+ * @param {Array<string>=} playoutFormats - Playout formats for the VOD offering, e.g. ["hls-clear", "hls-fairplay"].
+ * Valid values are the keys of src/abr_profiles/playout_formats.js. DRM is enabled if any format is not clear
+ * @param {boolean=} includeTags - Copy video tags from the live stream (default false)
+ * @param {boolean=} defaultDash - Add a clear DASH default_dash offering for Chromecast (default false)
+ * @param {boolean=} keepExistingStreams - Preserve existing target stream info, including thumbnails (default false)
+ * @param {Object=} streams - Stream selection map passed to live-to-VOD initialization
+ * @param {string=} startTime - ISO-8601 start time for the clip
+ * @param {string=} endTime - ISO-8601 end time for the clip
  * @param {string=} eventId -
  * @param {boolean=} finalize - If enabled, target object will be finalized after copy to vod operations
  * @param {number=} recordingPeriod - Determines which recording period to copy, which are 0-based. -1 copies the current (or last) period
@@ -2934,6 +3216,12 @@ exports.StreamListUrls = async function({siteId}={}) {
 exports.StreamCopyToVod = async function({
   name,
   targetObjectId,
+  writeToken,
+  drm=false,
+  playoutFormats,
+  includeTags=false,
+  defaultDash=false,
+  keepExistingStreams=false,
   eventId,
   streams=null,
   finalize=true,
@@ -2942,10 +3230,44 @@ exports.StreamCopyToVod = async function({
   endTime=""
 }) {
   const objectId = name;
-  const abrProfile = require("../abr_profiles/abr_profile_live_to_vod.js");
+  const clearProfile = require("../abr_profiles/abr_profile_live_to_vod.js");
+  const drmProfile = require("../abr_profiles/abr_profile_live_to_vod_drm.js");
 
-  const status = await this.StreamStatus({name});
+  if(playoutFormats) {
+    const invalid = playoutFormats.filter(format => !PlayoutFormats[format]);
+    if(playoutFormats.length === 0 || invalid.length > 0) {
+      throw Error(`Invalid playoutFormats: ${invalid.join(", ") || "none given"}. Valid values: ${Object.keys(PlayoutFormats).join(", ")}`);
+    }
+
+    drm = playoutFormats.some(format => !format.includes("clear"));
+  }
+
+  const abrProfile = R.clone(drm ? drmProfile : clearProfile);
+
+  if(playoutFormats) {
+    abrProfile.playout_formats = R.clone(R.pick(playoutFormats, PlayoutFormats));
+  }
+
+  const status = await this.StreamStatus({name, includeRecordingInfo: true, includeParams: true});
   const libraryId = status.libraryId;
+  const recordingParams = status.recordingParams;
+  const xcParams = recordingParams?.xc_params;
+
+  // Determine segment durations for audio and video
+  // Stream config uses '_seg_duration_ts' which represents part duration (15 segments)
+  // Note recordingParams.source_timescale is actually the timescale of the mez output
+  for(const [type, durationTs, timescale] of [
+    ["audio", xcParams?.audio_seg_duration_ts, xcParams?.sample_rate],
+    ["video", xcParams?.video_seg_duration_ts, recordingParams?.source_timescale]
+  ]) {
+    if(!Number.isFinite(durationTs) || durationTs <= 0 ||
+      !Number.isFinite(timescale) || timescale <= 0) {
+      throw Error(`Bad recording config segment duration - ${type}`);
+    }
+
+    abrProfile.segment_specs[type].target_dur = Fraction(durationTs)
+      .div(timescale).div(abrProfile.segment_specs[type].segs_per_chunk).valueOf();
+  }
 
   this.Log(`Copying stream ${name} to target ${targetObjectId}`);
 
@@ -2959,6 +3281,7 @@ exports.StreamCopyToVod = async function({
   const kmsCap = await this.ContentObjectMetadata({
     libraryId: targetLibraryId,
     objectId: targetObjectId,
+    writeToken,
     metadataSubtree: kmsCapId
   });
 
@@ -2974,21 +3297,40 @@ exports.StreamCopyToVod = async function({
 
     if(eventId) {
       // Retrieve start and end times for the event
-      let event = await this.CueInfo({eventId, status});
+      let event = await CueInfo.call(this, {eventId, status});
       if(event.eventStart && event.eventEnd) {
         startTime = event.eventStart;
         endTime = event.eventEnd;
       }
     }
 
-    const {writeToken} = await this.EditContentObject({
-      objectId: targetObjectId,
-      libraryId: targetLibraryId
-    });
+    if(!writeToken) {
+      const response = await this.EditContentObject({
+        objectId: targetObjectId,
+        libraryId: targetLibraryId
+      });
+      writeToken = response.writeToken;
+    }
 
     status.targetObjectId = targetObjectId;
     status.targetLibraryId = targetLibraryId;
     status.targetWriteToken = writeToken;
+
+    const preservedOfferingPoints = {};
+    for(const offeringKey of ["default", "default_dash"]) {
+      const existing = await this.ContentObjectMetadata({
+        libraryId: targetLibraryId,
+        objectId: targetObjectId,
+        writeToken,
+        metadataSubtree: `offerings/${offeringKey}`
+      });
+      if(existing && (existing.entry_point_rat !== undefined || existing.exit_point_rat !== undefined)) {
+        preservedOfferingPoints[offeringKey] = {
+          entry_point_rat: existing.entry_point_rat,
+          exit_point_rat: existing.exit_point_rat
+        };
+      }
+    }
 
     this.Log("Process live source (takes around 20 sec per hour of content)");
 
@@ -3003,7 +3345,8 @@ exports.StreamCopyToVod = async function({
         "end_time": endTime, // eg. "2023-10-03T02:15:00.00Z",
         "streams": streams,
         "recording_period": recordingPeriod,
-        "variant_key": "default"
+        "variant_key": "default",
+        "include_tags": includeTags
       },
       constant: false,
       format: "text"
@@ -3014,7 +3357,21 @@ exports.StreamCopyToVod = async function({
       "offering_key": "default",
       "prod_master_hash": writeToken,
       "variant_key": "default",
-      "keep_other_streams": false
+      "keep_other_streams": keepExistingStreams,
+      ...(defaultDash && {
+        "additional_offering_specs": {
+          "default_dash": [{
+            "op": "replace",
+            "path": "/playout/playout_formats",
+            "value": {
+              "dash-clear": {
+                "drm": null,
+                "protocol": {"min_buffer_length": 2, "type": "ProtoDash"}
+              }
+            }
+          }]
+        }
+      })
     };
 
     await this.CallBitcodeMethod({
@@ -3051,6 +3408,31 @@ exports.StreamCopyToVod = async function({
       constant: false,
       format: "text"
     });
+
+    // Mezzanine initialization/finalization can overwrite playback trim points.
+    for(const [offeringKey, points] of Object.entries(preservedOfferingPoints)) {
+      const offering = await this.ContentObjectMetadata({
+        libraryId: targetLibraryId,
+        objectId: targetObjectId,
+        writeToken,
+        metadataSubtree: `offerings/${offeringKey}`
+      });
+      if(!offering) { continue; }
+
+      if(points.entry_point_rat !== undefined) {
+        offering.entry_point_rat = points.entry_point_rat;
+      }
+      if(points.exit_point_rat !== undefined) {
+        offering.exit_point_rat = points.exit_point_rat;
+      }
+      await this.ReplaceMetadata({
+        libraryId: targetLibraryId,
+        objectId: targetObjectId,
+        writeToken,
+        metadataSubtree: `offerings/${offeringKey}`,
+        metadata: offering
+      });
+    }
 
     if(finalize) {
       const finalizeResponse = await this.FinalizeContentObject({
@@ -3354,7 +3736,7 @@ exports.AuditStream = async function({objectId, versionHash, salt, samples, auth
 /**
  * Live output delivery protocols. Exactly one delivery block is present on a LiveOutput.
  *
- * @typedef {("srt_pull"|"srt_push"|"rtp"|"udp")} OutputDeliveryType
+ * @typedef {("srt_pull"|"srt_push"|"rtp"|"udp"|"rtmp")} OutputDeliveryType
  */
 
 /**
@@ -3363,6 +3745,17 @@ exports.AuditStream = async function({objectId, versionHash, salt, samples, auth
  * @typedef {Object} OutputInput
  * @property {string=} stream - Object ID of the input stream, e.g. "iq__AAA" (null to disconnect)
  * @property {string=} offering - Offering key of the input stream to use (optional; defaults to the stream's default offering)
+ * @property {string=} token - Auth token for accessing the live stream object
+ * @property {OutputFmp4=} fmp4 - fMP4 source selection (rtmp outputs)
+ */
+
+/**
+ * fMP4 source selection for an RTMP output - selects an existing ABR rung of its input stream.
+ *
+ * @typedef {Object} OutputFmp4
+ * @property {string=} audio_name - Audio stream_name from the stream ladder_specs, e.g. "audio_1". Omit to select the default audio; "none" selects video only. Audio must be AAC.
+ * @property {string=} latency - Target latency (dejittering buffer) with time units, e.g. "750ms"
+ * @property {string=} representation - Video representation from the stream ladder_specs, e.g. "videovideo_960x540_h264@2000000".
  */
 
 /**
@@ -3443,31 +3836,48 @@ exports.AuditStream = async function({objectId, versionHash, salt, samples, auth
  */
 
 /**
+ * RTMP/RTMPS delivery: the fabric node designated by node_id pushes the live stream to the specified
+ * URL, authenticating with the stream key.
+ *
+ * @typedef {Object} OutputRtmp
+ * @property {string} url - Destination RTMP or RTMPS URL (e.g. "rtmps://a.rtmps.youtube.com/live2")
+ * @property {string} stream_key - Stream key for the destination
+ * @property {string=} node_id - ID of the fabric node that pushes to the destination URL, e.g. "inodAAA" (resolved from elvgeo if omitted)
+ * @property {string=} elvgeo - Geo region used to select a node; resolved to node_id on create
+ */
+
+/**
  * A single live output. Keyed by output ID in the outputs map. Exactly one of
- * srt_push / srt_pull / rtp / udp is present and selects the delivery protocol.
+ * srt_push / srt_pull / rtp / udp / rtmp is present and selects the delivery protocol.
  *
  * @typedef {Object} LiveOutput
  * @property {boolean=} enabled - Whether the output is enabled
  * @property {string=} name - Display name for the output
  * @property {string=} description - Description of the output
  * @property {string=} external_id - External identifier for the output
+ * @property {Object=} custom - Arbitrary client data, stored and returned as-is
  * @property {OutputInput=} input - Input stream configuration
  * @property {OutputSrtPush=} srt_push - SRT push delivery configuration
  * @property {OutputSrtPull=} srt_pull - SRT pull delivery configuration
  * @property {OutputRtp=} rtp - RTP delivery configuration
  * @property {OutputUdp=} udp - UDP delivery configuration
+ * @property {OutputRtmp=} rtmp - RTMP/RTMPS delivery configuration
  */
 
 /**
  * Delivery envelope accepted by OutputsCreate. The `type` selects the protocol and `settings`
- * carries the matching delivery block (OutputSrtPush / OutputSrtPull / OutputRtp / OutputUdp).
+ * carries the matching delivery block (OutputSrtPush / OutputSrtPull / OutputRtp / OutputUdp / OutputRtmp).
  *
  * @typedef {Object} OutputDelivery
  * @property {OutputDeliveryType} type - Delivery protocol
- * @property {(OutputSrtPush|OutputSrtPull|OutputRtp|OutputUdp)} settings - Protocol-specific delivery settings
+ * @property {(OutputSrtPush|OutputSrtPull|OutputRtp|OutputUdp|OutputRtmp)} settings - Protocol-specific delivery settings
+ * @property {OutputFmp4=} fmp4 - fMP4 source selection (rtmp only); written to the output's input.fmp4 when a stream is specified
  */
 
-const DELIVERY_PROTOCOLS = ["srt_pull", "srt_push", "rtp", "udp"];
+const DELIVERY_PROTOCOLS = ["srt_pull", "srt_push", "rtp", "udp", "rtmp"];
+
+// Protocols delivered by pushing from a single node to a destination URL
+const PUSH_PROTOCOLS = ["srt_push", "rtp", "udp", "rtmp"];
 
 const OutputDeliverySettings = (value) => {
   const type = DELIVERY_PROTOCOLS.find(protocol => value && value[protocol]);
@@ -3521,8 +3931,8 @@ exports.OutputsList = async function({libraryId, objectId, includeState=true}) {
     libraryId = await this.ContentObjectLibraryId({objectId});
   }
 
-  // Route to any live egress node for the initial list call (only necessary until the API is globally available)
-  const {restore} = await RouteToLiveEgress({client: this});
+  // Send the list call to any live egress node (only necessary until the API is globally available)
+  const egressUrl = await LiveEgressNodeUrl({client: this});
 
   let outputs;
   try {
@@ -3530,7 +3940,8 @@ exports.OutputsList = async function({libraryId, objectId, includeState=true}) {
       libraryId,
       objectId,
       method: "live/outputs",
-      constant:  true
+      constant:  true,
+      nodeUrl: egressUrl
     });
   } catch(error) {
     if(error.status === 404) {
@@ -3539,11 +3950,9 @@ exports.OutputsList = async function({libraryId, objectId, includeState=true}) {
     }
 
     throw error;
-  } finally {
-    restore();
   }
 
-  // Enrich each output's input stream name/status concurrently (read-only, no routing changes)
+  // Enrich each output's input stream name/status concurrently (read-only)
   await this.utils.LimitedMap(
     10,
     Object.values(outputs),
@@ -3590,8 +3999,8 @@ exports.OutputsList = async function({libraryId, objectId, includeState=true}) {
     }
   });
 
-  // Rewrite fabric-generated srt_pull URLs to the egress host, and group outputs by node
-  const outputsByNode = {};
+  // Rewrite fabric-generated srt_pull URLs to the egress host, and collect outputs with a resolved node
+  const outputNodeUrls = {};
   for(const [key, value] of Object.entries(outputs)) {
     const nodeId = OutputDeliveryNodeId(value);
     const fabricUrl = nodeId && nodeUrls[nodeId];
@@ -3602,36 +4011,28 @@ exports.OutputsList = async function({libraryId, objectId, includeState=true}) {
       value.state = {};
       continue;
     }
-    (outputsByNode[nodeId] = outputsByNode[nodeId] || []).push(key);
+    outputNodeUrls[key] = fabricUrl;
   }
 
-  // Fetch state per node: route to the node once, fetch its outputs concurrently, then restore
-  const savedURIs = [...this.fabricURIs];
-  try {
-    for(const [nodeId, outputIds] of Object.entries(outputsByNode)) {
-      this.SetNodes({fabricURIs: [nodeUrls[nodeId]]});
-
-      await this.utils.LimitedMap(10, outputIds, async outputId => {
-        try {
-          outputs[outputId].state = await this.CallBitcodeMethod({
-            libraryId,
-            objectId,
-            method: UrlJoin("live", "outputs", outputId, "state"),
-            queryParams: {
-              "client_stats": 1,
-              "srt_stats": 1
-            },
-            constant: true
-          });
-        } catch(error) {
-          this.Log(`Failed to retrieve state for output ${outputId}: ${error.message}`, true);
-          outputs[outputId].state = {};
-        }
+  // Fetch each output's state from its own egress node concurrently
+  await this.utils.LimitedMap(10, Object.keys(outputNodeUrls), async outputId => {
+    try {
+      outputs[outputId].state = await this.CallBitcodeMethod({
+        libraryId,
+        objectId,
+        method: UrlJoin("live", "outputs", outputId, "state"),
+        queryParams: {
+          "client_stats": 1,
+          "srt_stats": 1
+        },
+        constant: true,
+        nodeUrl: outputNodeUrls[outputId]
       });
+    } catch(error) {
+      this.Log(`Failed to retrieve state for output ${outputId}: ${error.message}`, true);
+      outputs[outputId].state = {};
     }
-  } finally {
-    this.SetNodes({fabricURIs: savedURIs});
-  }
+  });
 
   return outputs;
 };
@@ -3656,19 +4057,13 @@ exports.OutputsListItem = async function({libraryId, objectId, outputId, include
     libraryId = await this.ContentObjectLibraryId({objectId});
   }
 
-  const {restore} = await RouteToLiveEgress({client: this});
-
-  let outputs;
-  try {
-    outputs = await this.CallBitcodeMethod({
-      libraryId,
-      objectId,
-      method: "live/outputs",
-      constant: true
-    });
-  } finally {
-    restore();
-  }
+  const outputs = await this.CallBitcodeMethod({
+    libraryId,
+    objectId,
+    method: "live/outputs",
+    constant: true,
+    nodeUrl: await LiveEgressNodeUrl({client: this})
+  });
 
   let value = outputs[outputId];
 
@@ -3730,99 +4125,79 @@ exports.OutputsState = async function({libraryId, objectId, outputId, nodeId, in
     libraryId = await this.ContentObjectLibraryId({objectId});
   }
 
-  // Route to a live egress node first so the output config fetch below succeeds
-  const {restore} = await RouteToLiveEgress({client: this});
+  const {nodeUrl, config} = await OutputNodeUrl({client: this, libraryId, objectId, outputId, nodeId});
 
-  try {
-    const {config} = await RouteToOutputNode({client: this, libraryId, objectId, outputId, nodeId});
-
-    if(!includeState) {
-      return config;
-    }
-
-    const state = await this.CallBitcodeMethod({
-      libraryId,
-      objectId,
-      method: UrlJoin("live", "outputs", outputId, "state"),
-      queryParams: {
-        "client_stats": 1,
-        "srt_stats": 1
-      },
-      constant: true
-    });
-
-    return {
-      ...config,
-      state
-    };
-  } finally {
-    restore();
+  if(!includeState) {
+    return config;
   }
+
+  const state = await this.CallBitcodeMethod({
+    libraryId,
+    objectId,
+    method: UrlJoin("live", "outputs", outputId, "state"),
+    queryParams: {
+      "client_stats": 1,
+      "srt_stats": 1
+    },
+    constant: true,
+    nodeUrl
+  });
+
+  return {
+    ...config,
+    state
+  };
 };
 
 /**
- * Pin (route) the client to the egress node for a specific output. Fetches the output config
- * to determine the node ID then sets the client fabric URIs.
- * Node ID is retrieved from the output's delivery block (srt_push / srt_pull / rtp / udp).
- * Assumes the client is already routed to an eligible egress node (via RouteToLiveEgress).
- * Returns a function that restores the original fabric URIs.
+ * Resolve the fabric URL of the egress node serving a specific output. Without a nodeId, fetches
+ * the output config from a live egress node to find it.
+ * Node ID is retrieved from the output's delivery block (srt_push / srt_pull / rtp / udp / rtmp).
+ * Requests are sent with this URL per call, so the client's fabric URIs are never changed.
  *
  * @param {Object} client - ElvClient instance
  * @param {string} libraryId - Library ID of the output settings object
  * @param {string} objectId - Object ID of the output settings object
  * @param {string} outputId - ID of the output
  * @param {string=} nodeId - Node ID if already known (skips config fetch)
- * @returns {Promise<{restore: Function, config: Object}>} - restore function and output config
+ * @returns {Promise<{nodeUrl: (string|undefined), config: Object}>} - The output node's fabric URL and output config
  */
-const RouteToOutputNode = async ({client, libraryId, objectId, outputId, nodeId}) => {
-  const savedURIs = [...client.fabricURIs];
-  const restore = () => client.SetNodes({fabricURIs: savedURIs});
-
+const OutputNodeUrl = async ({client, libraryId, objectId, outputId, nodeId}) => {
   let config;
   if(!nodeId) {
     config = await client.CallBitcodeMethod({
       libraryId,
       objectId,
       method: UrlJoin("live", "outputs", outputId),
-      constant: true
+      constant: true,
+      nodeUrl: await LiveEgressNodeUrl({client})
     });
     nodeId = OutputDeliveryNodeId(config);
   }
 
-  if(nodeId) {
-    const nodes = await client.SpaceNodes({matchNodeId: nodeId});
-    const fabricUrl = nodes?.[0]?.services?.fabric_api?.urls?.[0];
-    if(fabricUrl) {
-      client.SetNodes({fabricURIs: [fabricUrl]});
-      if(config) { await client.OutputsResolveSrtPullUrls({value: config}); }
-    }
-  }
+  if(!nodeId) { return {config}; }
 
-  return {restore, config};
+  const nodeUrl = await NodeFabricUrl({client, nodeId});
+  if(nodeUrl && config) { await client.OutputsResolveSrtPullUrls({value: config}); }
+
+  return {nodeUrl, config};
 };
 
 /**
- * Pin (route) the client to any eligible live egress node from the /config API.
- * Returns a function that restores the original fabric URIs.
+ * Resolve the fabric URL of any eligible live egress node from the /config API.
+ * Requests are sent with this URL per call, so the client's fabric URIs are never changed.
  *
  * @param {Object} client - ElvClient instance
- * @returns {Promise<{restore: Function}>} - restore function
+ * @returns {Promise<string|undefined>} - Egress node fabric URL, or undefined to use the default nodes
  */
-const RouteToLiveEgress = async ({client}) => {
-  const savedURIs = [...client.fabricURIs];
-  const restore = () => client.SetNodes({fabricURIs: savedURIs});
-
+const LiveEgressNodeUrl = async ({client}) => {
   const nodeId = await RetrieveOutputNodeId({client});
+  return nodeId ? NodeFabricUrl({client, nodeId}) : undefined;
+};
 
-  if(nodeId) {
-    const nodes = await client.SpaceNodes({matchNodeId: nodeId});
-    const fabricUrl = nodes?.[0]?.services?.fabric_api?.urls?.[0];
-    if(fabricUrl) {
-      client.SetNodes({fabricURIs: [fabricUrl]});
-    }
-  }
-
-  return {restore};
+const NodeFabricUrl = async ({client, nodeId}) => {
+  const nodes = await client.SpaceNodes({matchNodeId: nodeId});
+  return nodes?.[0]?.services?.fabric_api?.urls?.[0];
 };
 
 /**
@@ -3870,8 +4245,8 @@ const RetrieveOutputNodeId = async ({client, nodeIds, geos}) => {
  *
  * The delivery protocol is selected with `delivery.type` and configured with `delivery.settings`,
  * whose fields match the corresponding delivery block (see {@link OutputSrtPush}, {@link OutputSrtPull},
- * {@link OutputRtp}, {@link OutputUdp}). The output is pinned to an egress node, resolved in order
- * (node_ids/elvgeos for srt_pull, node_id/elvgeo for srt_push/rtp/udp):
+ * {@link OutputRtp}, {@link OutputUdp}, {@link OutputRtmp}). The output is pinned to an egress node, resolved in order
+ * (node_ids/elvgeos for srt_pull, node_id/elvgeo for srt_push/rtp/udp/rtmp):
  * - the node ID, if provided directly
  * - the geo, resolved against the fabric config `live_egress` services
  * - otherwise, the first available `live_egress` node
@@ -3886,11 +4261,27 @@ const RetrieveOutputNodeId = async ({client, nodeIds, geos}) => {
  * @param {string} objectId - Object ID of the outputs settings object
  * @param {string=} streamObjectId - Object ID of the input stream to use as the output source
  * @param {string=} offering - Offering key of the input stream to use
+ * @param {string=} inputToken - Auth token for reading the input stream. If omitted, create an editor-signed token valid for 30 days
  * @param {boolean=} enabled - Whether the output is enabled (forced to false when no stream is specified)
  * @param {string=} name - Display name for the output
  * @param {string=} description - Description of the output
  * @param {string=} externalId - External identifier for the output
- * @param {OutputDelivery} delivery - Delivery configuration: `{type, settings}`
+ * @param {Object=} custom - Arbitrary client data, stored and returned as-is
+ * @param {OutputDelivery} delivery - Delivery configuration: `{type, settings, fmp4}`
+ * @param {OutputFmp4=} delivery.fmp4 - RTMP source selection, forwarded as input.fmp4 only when streamObjectId is supplied
+ * @param {string=} delivery.fmp4.representation - Video representation from the stream ladder_specs, e.g. "videovideo_960x540_h264@2000000"
+ * @param {string=} delivery.fmp4.audio_name - Audio stream_name from the stream ladder_specs, e.g. "audio_1". Omit to select the default audio; "none" selects video only. Audio must be AAC.
+ * @param {string=} delivery.fmp4.latency - Target latency (dejittering buffer)with time units, e.g. "750ms"
+ *
+ * @example
+ * await client.OutputsCreate({
+ *   objectId, streamObjectId, custom: {designation: "primary"},
+ *   delivery: {
+ *     type: "rtmp",
+ *     settings: {url: "rtmps://example.com/live", stream_key: "stream-key"},
+ *     fmp4: {representation: "videovideo_960x540_h264@2000000", audio_name: "audio_1", latency: "750ms"}
+ *   }
+ * });
  *
  * @returns {Promise<Object>} - The created output
  */
@@ -3899,28 +4290,43 @@ exports.OutputsCreate = async function({
   objectId,
   streamObjectId,
   offering,
+  inputToken,
   enabled,
   name,
   description,
   externalId,
+  custom,
   delivery
 }) {
   ValidateObject(objectId);
 
-  const {type, settings = {}} = delivery || {};
+  const {type, settings = {}, fmp4} = delivery || {};
 
   if(!DELIVERY_PROTOCOLS.includes(type)) {
     throw new Error(`delivery.type must be one of ${DELIVERY_PROTOCOLS.join(", ")}`);
   }
 
-  // srt_pull uses array node_ids/elvgeos; srt_push/rtp/udp use singular node_id/elvgeo/url
+  // srt_pull uses array node_ids/elvgeos; srt_push/rtp/udp/rtmp use singular node_id/elvgeo/url
   const isPull = type === "srt_pull";
 
   if(isPull && settings.node_ids?.length && settings.elvgeos?.length) {
     throw new Error("delivery.settings may specify either node_ids or elvgeos, not both");
   }
-  if(["srt_push", "rtp", "udp"].includes(type) && !settings.url) {
+  if(["srt_push", "rtp", "udp", "rtmp"].includes(type) && !settings.url) {
     throw new Error(`delivery.settings.url is required for ${type} outputs`);
+  }
+  if(type === "rtmp" && !/^rtmps?:\/\//i.test(settings.url)) {
+    throw new Error("delivery.settings.url must start with rtmp:// or rtmps:// for rtmp outputs");
+  }
+  if(type === "rtmp" && !settings.stream_key) {
+    throw new Error("delivery.settings.stream_key is required for rtmp outputs");
+  }
+
+  if(streamObjectId && !inputToken) {
+    inputToken = await this.CreateSignedToken({
+      objectId: streamObjectId,
+      duration: 30 * 86400000
+    });
   }
 
   if(!libraryId) {
@@ -3948,8 +4354,6 @@ exports.OutputsCreate = async function({
     delete settings.elvgeo;
   }
 
-  const {restore} = await RouteToLiveEgress({client: this});
-
   if(
     (type === "srt_pull" || type === "srt_push") &&
     settings.connection?.enforced_encryption &&
@@ -3960,38 +4364,40 @@ exports.OutputsCreate = async function({
     settings.connection.pb_keylen = 16;
   }
 
-  try {
-    const output = {
-      enabled: streamObjectId ? enabled : false,
-      name,
-      description,
-      external_id: externalId,
-      input: streamObjectId ? {stream: streamObjectId, offering} : undefined,
-      [type]: settings
-    };
+  const output = {
+    enabled: streamObjectId ? enabled : false,
+    name,
+    description,
+    external_id: externalId,
+    custom,
+    input: streamObjectId ? {stream: streamObjectId, offering, token: inputToken, fmp4: type === "rtmp" ? fmp4 : undefined} : undefined,
+    [type]: settings
+  };
 
-    const {writeToken} = await this.EditContentObject({libraryId, objectId});
+  // The write token is created on a live egress node; requests using it stay pinned there
+  const {writeToken} = await this.EditContentObject({
+    libraryId,
+    objectId,
+    nodeUrl: await LiveEgressNodeUrl({client: this})
+  });
 
-    const outputs = await this.CallBitcodeMethod({
-      libraryId,
-      objectId,
-      writeToken,
-      method: "live/outputs",
-      constant: false,
-      body: output
-    });
+  const outputs = await this.CallBitcodeMethod({
+    libraryId,
+    objectId,
+    writeToken,
+    method: "live/outputs",
+    constant: false,
+    body: output
+  });
 
-    await this.FinalizeContentObject({
-      libraryId,
-      objectId,
-      writeToken,
-      commitMessage: "Create output"
-    });
+  await this.FinalizeContentObject({
+    libraryId,
+    objectId,
+    writeToken,
+    commitMessage: "Create output"
+  });
 
-    return outputs;
-  } finally {
-    restore();
-  }
+  return outputs;
 };
 
 /**
@@ -4029,44 +4435,42 @@ exports.OutputsModify = async function({
     libraryId = await this.ContentObjectLibraryId({objectId});
   }
 
-  // Route to any live egress node
-  const {restore} = await RouteToLiveEgress({client: this});
+  // The write token is created on a live egress node; requests using it stay pinned there
+  if(!writeToken) {
+    ({writeToken} = await this.EditContentObject({
+      libraryId,
+      objectId,
+      nodeUrl: await LiveEgressNodeUrl({client: this})
+    }));
+  }
 
-  try {
-    if(!writeToken) {
-      ({writeToken} = await this.EditContentObject({libraryId, objectId}));
-    }
+  const deliverySettings = OutputDeliverySettings(output);
+  if(deliverySettings?.connection?.enforced_encryption && !deliverySettings.passphrase) {
+    deliverySettings.passphrase = Buffer.from(
+      globalThis.crypto.getRandomValues(new Uint8Array(16))
+    ).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+  }
 
-    const deliverySettings = OutputDeliverySettings(output);
-    if(deliverySettings?.connection?.enforced_encryption && !deliverySettings.passphrase) {
-      deliverySettings.passphrase = Buffer.from(
-        globalThis.crypto.getRandomValues(new Uint8Array(16))
-      ).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
-    }
+  const outputs = await this.CallBitcodeMethod({
+    libraryId,
+    objectId,
+    writeToken,
+    method: UrlJoin("live", "outputs", outputId),
+    verb: "PUT",
+    constant: false,
+    body: output
+  });
 
-    const outputs = await this.CallBitcodeMethod({
+  if(finalize) {
+    await this.FinalizeContentObject({
       libraryId,
       objectId,
       writeToken,
-      method: UrlJoin("live", "outputs", outputId),
-      verb: "PUT",
-      constant: false,
-      body: output
+      commitMessage: "Modify output"
     });
-
-    if(finalize) {
-      await this.FinalizeContentObject({
-        libraryId,
-        objectId,
-        writeToken,
-        commitMessage: "Modify output"
-      });
-    }
-
-    return outputs;
-  } finally {
-    restore();
   }
+
+  return outputs;
 };
 
 /**
@@ -4097,45 +4501,42 @@ exports.OutputsModifyBatch = async function({libraryId, objectId, outputs}) {
     libraryId = await this.ContentObjectLibraryId({objectId});
   }
 
-  const {restore} = await RouteToLiveEgress({client: this});
+  const nodeUrl = await LiveEgressNodeUrl({client: this});
 
-  try {
-    // Read all current outputs and merge changes on top
-    const current = await this.CallBitcodeMethod({
-      libraryId,
-      objectId,
-      method: "live/outputs",
-      constant: true
-    });
+  // Read all current outputs and merge changes on top
+  const current = await this.CallBitcodeMethod({
+    libraryId,
+    objectId,
+    method: "live/outputs",
+    constant: true,
+    nodeUrl
+  });
 
-    const merged = {...current};
-    for(const [id, changes] of Object.entries(outputs)) {
-      merged[id] = {...(current[id] || {}), ...changes};
-    }
-
-    const {writeToken} = await this.EditContentObject({libraryId, objectId});
-
-    const result = await this.CallBitcodeMethod({
-      libraryId,
-      objectId,
-      writeToken,
-      method: "live/outputs",
-      verb: "PUT",
-      constant: false,
-      body: merged
-    });
-
-    await this.FinalizeContentObject({
-      libraryId,
-      objectId,
-      writeToken,
-      commitMessage: "Modify outputs (batch)"
-    });
-
-    return result;
-  } finally {
-    restore();
+  const merged = {...current};
+  for(const [id, changes] of Object.entries(outputs)) {
+    merged[id] = {...(current[id] || {}), ...changes};
   }
+
+  const {writeToken} = await this.EditContentObject({libraryId, objectId, nodeUrl});
+
+  const result = await this.CallBitcodeMethod({
+    libraryId,
+    objectId,
+    writeToken,
+    method: "live/outputs",
+    verb: "PUT",
+    constant: false,
+    body: merged
+  });
+
+  await this.FinalizeContentObject({
+    libraryId,
+    objectId,
+    writeToken,
+    commitMessage: "Modify outputs (batch)"
+  });
+
+  return result;
 };
 
 /**
@@ -4157,27 +4558,21 @@ exports.OutputsStop = async function({libraryId, objectId, outputId}) {
     libraryId = await this.ContentObjectLibraryId({objectId});
   }
 
-  // Route to a live egress node, then to the specific output's node
-  const {restore} = await RouteToLiveEgress({client: this});
-  await RouteToOutputNode({client: this, libraryId, objectId, outputId});
+  // The write token is created on the output's own node; requests using it stay pinned there
+  const {nodeUrl} = await OutputNodeUrl({client: this, libraryId, objectId, outputId});
+  const {writeToken} = await this.EditContentObject({libraryId, objectId, nodeUrl});
 
-  try {
-    const {writeToken} = await this.EditContentObject({libraryId, objectId});
+  const response = await this.CallBitcodeMethod({
+    libraryId,
+    objectId,
+    writeToken,
+    method: UrlJoin("live", "outputs", outputId, "ctrl", "stop"),
+    constant: false
+  });
 
-    const response = await this.CallBitcodeMethod({
-      libraryId,
-      objectId,
-      writeToken,
-      method: UrlJoin("live", "outputs", outputId, "ctrl", "stop"),
-      constant: false
-    });
+  await this.DeleteWriteToken({writeToken});
 
-    await this.DeleteWriteToken({writeToken});
-
-    return response;
-  } finally {
-    restore();
-  }
+  return response;
 };
 
 /**
@@ -4199,20 +4594,47 @@ exports.OutputsReset = async function({libraryId, objectId, outputId}) {
     libraryId = await this.ContentObjectLibraryId({objectId});
   }
 
-  // Route to a live egress node, then to the specific output's node
-  const {restore} = await RouteToLiveEgress({client: this});
-  await RouteToOutputNode({client: this, libraryId, objectId, outputId});
+  const {nodeUrl} = await OutputNodeUrl({client: this, libraryId, objectId, outputId});
 
-  try {
-    return await this.CallBitcodeMethod({
-      libraryId,
-      objectId,
-      method: UrlJoin("live", "outputs", outputId, "ctrl", "reset"),
-      constant: false
-    });
-  } finally {
-    restore();
+  return await this.CallBitcodeMethod({
+    libraryId,
+    objectId,
+    method: UrlJoin("live", "outputs", outputId, "ctrl", "reset"),
+    constant: false,
+    nodeUrl
+  });
+};
+
+/**
+ * Manually switch a live output's active input hop (e.g. primary <-> failover).
+ *
+ * @methodGroup Live Stream
+ * @namedParams
+ * @param {string=} libraryId - Library ID of the output settings object. If not provided, it will be retrieved automatically.
+ * @param {string} objectId - Object ID of the output settings object
+ * @param {string} outputId - ID of the output to switch
+ * @param {number=} hop=0 - Target hop index (0 = primary input, 1 = first failover input)
+ *
+ * @returns {Promise<Object>} - Response from the hop call
+ */
+exports.OutputsHop = async function({libraryId, objectId, outputId, hop=0}) {
+  ValidateObject(objectId);
+  ValidatePresence("outputId", outputId);
+
+  if(!libraryId) {
+    libraryId = await this.ContentObjectLibraryId({objectId});
   }
+
+  const {nodeUrl} = await OutputNodeUrl({client: this, libraryId, objectId, outputId});
+
+  return await this.CallBitcodeMethod({
+    libraryId,
+    objectId,
+    method: UrlJoin("live", "outputs", outputId, "ctrl", "hop"),
+    queryParams: {hop},
+    constant: false,
+    nodeUrl
+  });
 };
 
 /**
@@ -4234,32 +4656,30 @@ exports.OutputsDelete = async function({libraryId, objectId, outputId}) {
     libraryId = await this.ContentObjectLibraryId({objectId});
   }
 
-  // Route to any live egress node
-  const {restore} = await RouteToLiveEgress({client: this});
+  // The write token is created on a live egress node; requests using it stay pinned there
+  const {writeToken} = await this.EditContentObject({
+    libraryId,
+    objectId,
+    nodeUrl: await LiveEgressNodeUrl({client: this})
+  });
 
-  try {
-    const {writeToken} = await this.EditContentObject({libraryId, objectId});
+  const result = await this.CallBitcodeMethod({
+    libraryId,
+    objectId,
+    writeToken,
+    method: UrlJoin("live", "outputs", outputId),
+    verb: "DELETE",
+    constant: false,
+  });
 
-    const result = await this.CallBitcodeMethod({
-      libraryId,
-      objectId,
-      writeToken,
-      method: UrlJoin("live", "outputs", outputId),
-      verb: "DELETE",
-      constant: false,
-    });
+  await this.FinalizeContentObject({
+    libraryId,
+    objectId,
+    writeToken,
+    commitMessage: "Remove output"
+  });
 
-    await this.FinalizeContentObject({
-      libraryId,
-      objectId,
-      writeToken,
-      commitMessage: "Remove output"
-    });
-
-    return result;
-  } finally {
-    restore();
-  }
+  return result;
 };
 
 /**
@@ -4281,32 +4701,31 @@ exports.OutputsDeleteBatch = async function({libraryId, objectId, outputs}) {
     libraryId = await this.ContentObjectLibraryId({objectId});
   }
 
-  const {restore} = await RouteToLiveEgress({client: this});
+  // The write token is created on a live egress node; requests using it stay pinned there
+  const {writeToken} = await this.EditContentObject({
+    libraryId,
+    objectId,
+    nodeUrl: await LiveEgressNodeUrl({client: this})
+  });
 
-  try {
-    const {writeToken} = await this.EditContentObject({libraryId, objectId});
-
-    const results = [];
-    for(let outputId of outputs) {
-      results.push(await this.CallBitcodeMethod({
-        libraryId,
-        objectId,
-        writeToken,
-        method: UrlJoin("live", "outputs", outputId),
-        verb: "DELETE",
-        constant: false,
-      }));
-    }
-
-    await this.FinalizeContentObject({
+  const results = [];
+  for(let outputId of outputs) {
+    results.push(await this.CallBitcodeMethod({
       libraryId,
       objectId,
       writeToken,
-      commitMessage: "Remove outputs (batch)"
-    });
-
-    return results;
-  } finally {
-    restore();
+      method: UrlJoin("live", "outputs", outputId),
+      verb: "DELETE",
+      constant: false,
+    }));
   }
+
+  await this.FinalizeContentObject({
+    libraryId,
+    objectId,
+    writeToken,
+    commitMessage: "Remove outputs (batch)"
+  });
+
+  return results;
 };

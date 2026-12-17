@@ -48,6 +48,32 @@ const DefaultABRLadder = {
   ]
 };
 
+/*
+ * xc_params that pertain exclusively to video (removed from audio only configuration unless the profile states them)
+ */
+const VIDEO_ONLY_XC_PARAMS = [
+  "bitdepth",
+  "crf_str",
+  "dcodec",
+  "deinterlace",
+  "ecodec",
+  "enc_height",
+  "enc_width",
+  "filter_descriptor",
+  "force_keyint",
+  "level",
+  "preset",
+  "profile",
+  "rc_buffer_size",
+  "rc_max_rate",
+  "video_bitrate",
+  "video_frame_duration_ts",
+  "video_seg_duration_ts",
+  "video_time_base"
+];
+
+const INTERLACED_FIELD_ORDERS = ["tt", "bb", "tb", "bt"];
+
 const LiveconfTemplate = {
   live_recording: {
     fabric_config: {
@@ -192,6 +218,10 @@ class LiveConf {
     return audioStreams;
   }
 
+  isInterlaced() {
+    return INTERLACED_FIELD_ORDERS.includes(this.getStreamDataForCodecType("video")?.field_order);
+  }
+
   getFrameRate() {
     let videoStream = this.getStreamDataForCodecType("video");
     let frameRate = videoStream.r_frame_rate || videoStream.frame_rate;
@@ -255,11 +285,9 @@ class LiveConf {
         throw "protocol not supported - " + this.getFormat();
     }
 
-    if(audioCodec == "aac") {
-      seg.audio = 29.76 * sampleRate;
-    } else {
-      seg.audio = 29.76 * 48000; // Other codecs are resampled @48000
-    }
+    const audioSegDuration = seg.audioSegDuration ?? 29.76;
+    delete seg.audioSegDuration;
+    seg.audio = audioSegDuration * (audioCodec == "aac" ? sampleRate : 48000);
 
     return seg;
   }
@@ -315,9 +343,10 @@ class LiveConf {
         break;
       case "50":
         //seg.videoFrameDurationTs = 1800;
-        seg.video = sourceTimescale * 30;
-        seg.keyint = 100;
-        seg.duration = "30";
+        seg.video = sourceTimescale * 38.4;
+        seg.keyint = 128;
+        seg.duration = "38.4";
+        seg.audioSegDuration = 38.4;
         break;
       case "60":
         //seg.videoFrameDurationTs = 1500;
@@ -530,6 +559,12 @@ class LiveConf {
     const customRecordingParams = customSettings.liveRecordingConfigProfile?.recording_params;
     const customXcParams = customRecordingParams?.xc_params;
 
+    // A profile that states a ladder is used as-is, including one with no video rungs (audio only)
+    // A profile stating no ladder falls back to the default one
+    const ladder_specs = customSettings.liveRecordingConfigProfile?.playout_config?.ladder_specs;
+    const ladderProfile = ladder_specs ? ladder_specs : DefaultABRLadder;
+    const videoLadder = ladderProfile.video || [];
+
     // Fill in liveconf all formats have in common
     conf.live_recording.fabric_config.ingress_node_api = this.nodeUrl || null;
     conf.live_recording.fabric_config.ingress_node_id = this.nodeId || null;
@@ -538,14 +573,19 @@ class LiveConf {
     conf.live_recording.recording_config.recording_params.description = `Ingest stream ${fileName}`;
     conf.live_recording.recording_config.recording_params.name = `Ingest stream ${fileName}`;
     conf.live_recording.recording_config.recording_params.xc_params.sample_rate = sampleRate;
-    conf.live_recording.recording_config.recording_params.xc_params.enc_height = videoStream.height;
-    conf.live_recording.recording_config.recording_params.xc_params.enc_width = videoStream.width;
+
+    // Encoding dimensions default to the source but are overridden by profile values if present
+    conf.live_recording.recording_config.recording_params.xc_params.enc_height =
+      customXcParams?.enc_height ?? videoStream.height;
+    conf.live_recording.recording_config.recording_params.xc_params.enc_width =
+      customXcParams?.enc_width ?? videoStream.width;
 
     for(let i =0; i < Object.keys(audioStreams).length; i ++) {
       conf.live_recording.recording_config.recording_params.xc_params.audio_index[i] = parseInt(Object.keys(audioStreams)[i]);
     }
 
-    if(this.syncAudioToVideo) {
+    // An audio only ladder has no video stream to sync to
+    if(this.syncAudioToVideo && videoLadder.length > 0) {
       conf.live_recording.recording_config.recording_params.xc_params.sync_audio_to_stream_id = this.syncAudioToStreamIdValue();
     }
 
@@ -579,38 +619,43 @@ class LiveConf {
     const segDurations = this.calcSegDuration({sourceTimescale, sampleRate, audioCodec});
 
     // Segment conditioning parameters
-    conf.live_recording.recording_config.recording_params.xc_params.seg_duration = segDurations.duration;
-    conf.live_recording.recording_config.recording_params.xc_params.audio_seg_duration_ts = segDurations.audio;
+    conf.live_recording.recording_config.recording_params.xc_params.seg_duration = customXcParams?.seg_duration ?? segDurations.duration;
+    conf.live_recording.recording_config.recording_params.xc_params.audio_seg_duration_ts = customXcParams?.audio_seg_duration_ts ?? segDurations.audio;
     conf.live_recording.recording_config.recording_params.xc_params.video_seg_duration_ts =
       customXcParams?.video_seg_duration_ts ?? segDurations.video;
-    conf.live_recording.recording_config.recording_params.xc_params.force_keyint = segDurations.keyint;
+    conf.live_recording.recording_config.recording_params.xc_params.force_keyint = customXcParams?.force_keyint ?? segDurations.keyint;
 
-    // Optional override output timebase and frame duration (ts)
-    if(segDurations.videoTimeBase && R.isNil(customXcParams?.video_time_base)) {
-      conf.live_recording.recording_config.recording_params.xc_params.video_time_base = segDurations.videoTimeBase;
+    // These must be recomputed from scratch on every (re)configuration to avoid stale values
+    if(R.isNil(customXcParams?.video_time_base)) {
+      if(segDurations.videoTimeBase) {
+        conf.live_recording.recording_config.recording_params.xc_params.video_time_base = segDurations.videoTimeBase;
 
-      // Note 'source_timescale' needs to be set to the output timebase and is used by playout
-      if(R.isNil(customRecordingParams?.source_timescale)) {
-        conf.live_recording.recording_config.recording_params.source_timescale = this.calcOutputTimebase(segDurations.videoTimeBase);
+        // Note 'source_timescale' needs to be set to the output timebase and is used by playout
+        if(R.isNil(customRecordingParams?.source_timescale)) {
+          conf.live_recording.recording_config.recording_params.source_timescale = this.calcOutputTimebase(segDurations.videoTimeBase);
+        }
+      } else {
+        conf.live_recording.recording_config.recording_params.xc_params.video_time_base = null;
       }
     }
-    if(segDurations.videoFrameDurationTs && R.isNil(customXcParams?.video_frame_duration_ts)) {
-      conf.live_recording.recording_config.recording_params.xc_params.video_frame_duration_ts = segDurations.videoFrameDurationTs;
+    if(R.isNil(customXcParams?.video_frame_duration_ts)) {
+      conf.live_recording.recording_config.recording_params.xc_params.video_frame_duration_ts =
+        segDurations.videoFrameDurationTs || null;
     }
 
-    const ladder_specs = customSettings.liveRecordingConfigProfile?.playout_config?.ladder_specs;
-    const ladderProfile = ladder_specs?.video?.length > 0 ? ladder_specs : DefaultABRLadder;
-
-    conf.live_recording.recording_config.recording_params.xc_params.enc_height = videoStream.height;
-    conf.live_recording.recording_config.recording_params.xc_params.enc_width = videoStream.width;
+    if(this.isInterlaced()) {
+      conf.live_recording.recording_config.recording_params.xc_params.deinterlace = 1;
+    } else {
+      delete conf.live_recording.recording_config.recording_params.xc_params.deinterlace;
+    }
 
     // Reset ladder specs (updating existing stream will carry over old specs
     conf.live_recording.recording_config.recording_params.ladder_specs = [];
 
     // Determine video recording bitrate and ABR ladder
     let topLadderRate = 0;
-    for(let i = 0; i < ladderProfile.video.length; i ++) {
-      let elem = ladderProfile.video[i];
+    for(let i = 0; i < videoLadder.length; i ++) {
+      let elem = videoLadder[i];
       if(elem.height > videoStream.height)
         continue;
       if(elem.bit_rate > topLadderRate) {
@@ -622,8 +667,20 @@ class LiveConf {
       elem.representation = "videovideo_" + elem.width + "x" + elem.height + "_h264@" + elem.bit_rate;
       conf.live_recording.recording_config.recording_params.ladder_specs.push(elem);
     }
-    // Currently the recording bitrate is the top bitrate of the ladder (it will be configurable separately in the future)
-    conf.live_recording.recording_config.recording_params.xc_params.video_bitrate = topLadderRate;
+    // Currently the recording bitrate is the top bitrate of the ladder (it will be configurable separately in the future).
+    // An audio only ladder has no top rate and is not set.
+    if(videoLadder.length > 0) {
+      conf.live_recording.recording_config.recording_params.xc_params.video_bitrate = topLadderRate;
+    } else {
+      // Audio only (reconfiguring a stream to audio only needs to clear video)
+      delete conf.live_recording.playout_config?.ladder_specs?.video;
+
+      const xcParams = conf.live_recording.recording_config.recording_params.xc_params;
+      VIDEO_ONLY_XC_PARAMS.forEach(key => {
+        if(customXcParams && key in customXcParams) return;  // stated by the profile - leave it
+        delete xcParams[key];
+      });
+    }
 
     // Determine audio recording bitrate and ABR ladder
     let globalAudioBitrate = 0;

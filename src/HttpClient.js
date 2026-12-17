@@ -66,9 +66,15 @@ class HttpClient {
     forceFailover=false,
     allowRetry=true,
     uriIndex,
-    signal
+    signal,
+    nodeUrl
   }) {
     let baseURI = this.BaseURI(uriIndex);
+
+    if(nodeUrl) {
+      baseURI = new URI(nodeUrl);
+      allowFailover = false;
+    }
 
     // If URL contains a write token, it must go to the correct server and can not fail over
     const writeTokenMatch = path.replace(/^\//, "").match(/(qlibs\/ilib[a-zA-Z0-9]+|q|qid)\/(tqw__[a-zA-Z0-9]+)/);
@@ -183,7 +189,8 @@ class HttpClient {
           attempts: attempts + 1,
           uriIndex,
           forceFailover,
-          signal
+          signal,
+          nodeUrl
         });
       }
 

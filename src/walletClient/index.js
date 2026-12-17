@@ -463,7 +463,7 @@ class ElvWalletClient {
    * @param {string=} tenantId - ID of tenant with which to associate the user. If marketplace info was set upon initialization, this will be determined automatically.
    * @param {string=} email - Email address of the user. If not specified, this method will attempt to extract the email from the ID token.
    * @param {Array<string>=} signerURIs - (Only if using custom OAuth) - URIs corresponding to the key server(s) to use
-   * @param {boolean=} shareEmail=false - Whether or not the user consents to sharing their email
+   * @param {boolean=} shareEmail - Whether or not the user consents to sharing their email. If not specified, the user's existing setting is left unchanged.
    * @param {number=} tokenDuration=24 - Token expiration duration, in hours
    *
    * @returns {Promise<Object>} - Returns an authorization tokens that can be used to initialize the client using <a href="#Authenticate">Authenticate</a>.
@@ -480,7 +480,7 @@ class ElvWalletClient {
     tenantId,
     email,
     signerURIs,
-    shareEmail=false,
+    shareEmail,
     extraData={},
     nonce,
     installId,
@@ -495,15 +495,17 @@ class ElvWalletClient {
       tenantId = this.selectedMarketplaceInfo.tenantId;
     }
 
+    const loginData = { ...extraData };
+    if(typeof shareEmail !== "undefined") {
+      loginData.share_email = shareEmail;
+    }
+
     await this.client.SetRemoteSigner({
       idToken,
       userIdCode,
       tenantId,
       signerURIs,
-      extraData: {
-        ...extraData,
-        share_email: shareEmail
-      },
+      extraData: loginData,
       unsignedPublicAuth: true
     });
 
@@ -902,36 +904,47 @@ class ElvWalletClient {
         })) || {};
       }
 
-      marketplace.items = await Promise.all(
-        marketplace.items.map(async (item, index) => {
-          if(item.requires_permissions) {
-            let authorizationToken;
-            if(!this.loggedIn) {
-              // If not logged in, generated a dummy signed token
-              // Authorization may be based on geo-restriction, which doesn't require login
-              authorizationToken = await this.client.CreateFabricToken({});
-            }
+      const itemsRequiringPermissionCheck = marketplace.items.filter(item => item.requires_permissions);
 
-            try {
-              await this.client.ContentObjectMetadata({
-                versionHash: LinkTargetHash(item.nft_template),
-                metadataSubtree: "permissioned",
-                authorizationToken
-              });
+      let permissions = {};
+      if(itemsRequiringPermissionCheck.length > 0) {
+        try {
+          // If not logged in, generate a dummy signed token
+          // Authorization may be based on geo-restriction, which doesn't require login
+          const authorizationToken = this.loggedIn ? this.AuthToken() : await this.client.CreateFabricToken({});
 
-              item.authorized = true;
-            } catch(error) {
-              item.authorized = false;
-            }
-          }
+          // resolve every item's permission check in one batched call
+          const response = await Utils.ResponseToJson(
+            this.client.authClient.MakeAuthServiceRequest({
+              path: UrlJoin("as", "mw", "permission_check"),
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${authorizationToken}`
+              },
+              body: {
+                hashes: itemsRequiringPermissionCheck.map(item => LinkTargetHash(item.nft_template)).filter(hash => hash)
+              }
+            })
+          );
 
-          item.nftTemplateMetadata = ((item.nft_template || {}).nft || {});
-          item.nftTemplateHash = ((item.nft_template || {})["."] || {}).source;
-          item.itemIndex = index;
+          permissions = response.permissions || {};
+        } catch(error) {
+          // leave permissions empty, matching the previous per-item catch(error) => authorized = false behavior
+        }
+      }
 
-          return item;
-        })
-      );
+      marketplace.items = marketplace.items.map((item, index) => {
+        if(item.requires_permissions) {
+          const hash = LinkTargetHash(item.nft_template);
+          item.authorized = !!(permissions[hash] && permissions[hash].allowed);
+        }
+
+        item.nftTemplateMetadata = ((item.nft_template || {}).nft || {});
+        item.nftTemplateHash = ((item.nft_template || {})["."] || {}).source;
+        item.itemIndex = index;
+
+        return item;
+      });
 
       marketplace.collections = (marketplace.collections || []).map((collection, collectionIndex) => ({
         ...collection,
@@ -1261,7 +1274,7 @@ class ElvWalletClient {
         })
       );
 
-      return response
+      return (response || [])
         .map(status => {
           let [op, address, id] = status.op.split(":");
           address = address && address.startsWith("0x") ? Utils.FormatAddress(address) : address;
