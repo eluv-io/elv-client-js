@@ -66,6 +66,7 @@ class HttpClient {
     forceFailover=false,
     allowRetry=true,
     uriIndex,
+    signal,
     nodeUrl
   }) {
     let baseURI = this.BaseURI(uriIndex);
@@ -121,6 +122,13 @@ class HttpClient {
       headers: this.RequestHeaders(bodyType, headers)
     };
 
+    // Duck-type the signal rather than using instanceof AbortSignal: the global may not exist
+    // (Node < 15, old browsers), and signals from polyfills or other frames fail instanceof.
+    // Only forward something that looks like a signal, since fetch() rejects other values.
+    if(signal && typeof signal === "object" && typeof signal.aborted === "boolean") {
+      fetchParameters.signal = signal;
+    }
+
     if(method === "POST" || method === "PUT" || method === "DELETE") {
       if(body && bodyType === "JSON") {
         fetchParameters.body = JSON.stringify(body);
@@ -141,6 +149,11 @@ class HttpClient {
           fetchParameters
         );
     } catch(error) {
+      if(error && error.name === "AbortError") {
+        // Intentional cancellation - do not treat as a retryable server error
+        throw error;
+      }
+
       response = {
         ok: false,
         status: (error && error.status) || 500,
@@ -178,6 +191,7 @@ class HttpClient {
           attempts: attempts + 1,
           uriIndex,
           forceFailover,
+          signal,
           nodeUrl
         });
       }

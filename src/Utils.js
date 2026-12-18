@@ -815,6 +815,27 @@ const Utils = {
   // Alias for HLSJSSettings
   LiveHLSJSSettings({lowLatency=false, ultraLowLatency=false}) {
     return Utils.HLSJSSettings({profile: ultraLowLatency ? "ull" : lowLatency ? "ll" : "default"});
+  },
+
+  /**
+   * AbortError usable without DOMException (Node < 17). signal.reason is set as cause.
+   *
+   * @methodGroup Miscellaneous
+   * @namedParams
+   * @param {AbortSignal=} signal - The signal that was aborted
+   * @param {string=} message - Error message
+   *
+   * @returns {Error} - Error with name "AbortError"
+   */
+  AbortError({signal, message="Aborted"}={}) {
+    const error = new Error(message);
+    error.name = "AbortError";
+
+    if(signal && signal.reason !== undefined) {
+      error.cause = signal.reason;
+    }
+
+    return error;
   }
 };
 
